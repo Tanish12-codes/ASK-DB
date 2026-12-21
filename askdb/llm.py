@@ -25,8 +25,12 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from functools import cache
 from typing import Any
 
@@ -446,7 +450,11 @@ BACKOFF_CAP_S = 8.0
 # Rate limits, server errors and "overloaded" (Anthropic 529): worth retrying.
 # 4xx client errors (bad request, auth) are not; they fail the same way again.
 TRANSIENT_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
+# Rate limits are per-minute windows; short waits can't outlast them.
+RATE_LIMIT_BACKOFF_S = (10.0, 20.0, 40.0)
+MAX_RETRY_WAIT_S = 60.0  # never sleep longer than this for one retry
 _sleep = time.sleep  # tests replace this
+_clock = time.monotonic  # tests replace this
 
 
 def _status_of(exc: Exception) -> int | None:
@@ -474,6 +482,109 @@ def backoff_s(retry: int) -> float:
     return min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2**retry) * random.uniform(0.5, 1.0)
 
 
+def _gemini_error_body(exc: Exception) -> dict[str, Any]:
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        return details.get("error", details) if isinstance(details.get("error"), dict) else details
+    return {}
+
+
+def retry_hint_s(exc: Exception) -> float | None:
+    """Seconds the server asked us to wait, if it said.
+
+    Gemini: RetryInfo.retryDelay ("37s") in the error details.
+    OpenAI / Anthropic: the retry-after-ms or retry-after header (seconds or
+    an HTTP date).
+    """
+    for detail in _gemini_error_body(exc).get("details") or []:
+        if isinstance(detail, dict) and str(detail.get("@type", "")).endswith("RetryInfo"):
+            m = re.fullmatch(r"\s*([\d.]+)s\s*", str(detail.get("retryDelay", "")))
+            if m:
+                return float(m.group(1))
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is None:
+        return None
+    try:
+        if (ms := headers.get("retry-after-ms")) is not None:
+            return float(ms) / 1000
+        if (value := headers.get("retry-after")) is not None:
+            try:
+                return float(value)
+            except ValueError:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def is_daily_quota(exc: Exception) -> bool:
+    """A per-day quota won't reset within any sensible wait: don't retry it."""
+    return "perday" in json.dumps(_gemini_error_body(exc), default=str).lower()
+
+
+def wait_before_retry_s(exc: Exception, retry: int) -> float:
+    """How long to sleep before retry number `retry` (0-based)."""
+    hint = retry_hint_s(exc)
+    if hint is not None:
+        return min(MAX_RETRY_WAIT_S, hint + random.uniform(0.2, 1.0))
+    if _status_of(exc) == 429:
+        base = RATE_LIMIT_BACKOFF_S[min(retry, len(RATE_LIMIT_BACKOFF_S) - 1)]
+        return min(MAX_RETRY_WAIT_S, base * random.uniform(0.9, 1.1))
+    return backoff_s(retry)
+
+
+# --- client-side pacing -----------------------------------------------------
+
+
+class RatePacer:
+    """At most `rpm` calls in any 60-second window, shared by all threads.
+
+    A sliding window of recent call start times: when it's full, wait until
+    the oldest call is a minute old. Bursts up to `rpm` are allowed, which
+    matches how per-minute provider quotas count.
+    """
+
+    def __init__(self, rpm: int):
+        self.rpm = rpm
+        self._starts: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> float:
+        """Block until a call may start; returns the seconds waited."""
+        waited = 0.0
+        while True:
+            with self._lock:
+                now = _clock()
+                while self._starts and now - self._starts[0] >= 60.0:
+                    self._starts.popleft()
+                if len(self._starts) < self.rpm:
+                    self._starts.append(now)
+                    return waited
+                delay = 60.0 - (now - self._starts[0])
+            _sleep(delay)
+            waited += delay
+
+
+_pacer: RatePacer | None = None
+_pacer_lock = threading.Lock()
+
+
+def _get_pacer() -> RatePacer | None:
+    """The process-wide pacer for LLM_MAX_RPM (empty or 0 = no pacing)."""
+    global _pacer
+    raw = (os.getenv("LLM_MAX_RPM") or "").strip()
+    try:
+        rpm = int(raw) if raw else 0
+    except ValueError:
+        raise LLMError(f"LLM_MAX_RPM must be a whole number, got {raw!r}") from None
+    if rpm <= 0:
+        return None
+    with _pacer_lock:
+        if _pacer is None or _pacer.rpm != rpm:
+            _pacer = RatePacer(rpm)
+        return _pacer
+
+
 def chat(
     messages: list[dict[str, Any]],
     *,
@@ -495,17 +606,20 @@ def chat(
     to_request, call, from_response = _PROVIDERS[provider]
 
     request = to_request(messages, tools, system, temperature, model)
+    pacer = _get_pacer()
     start = time.perf_counter()
     retries = 0
     while True:
         try:
+            if pacer is not None:
+                pacer.acquire()  # every attempt counts against the quota
             raw = call(request)
             break
         except LLMError:
             raise
         except Exception as exc:
-            if is_transient(exc) and retries < MAX_ATTEMPTS - 1:
-                _sleep(backoff_s(retries))
+            if is_transient(exc) and not is_daily_quota(exc) and retries < MAX_ATTEMPTS - 1:
+                _sleep(wait_before_retry_s(exc, retries))
                 retries += 1
                 continue
             # Wrap SDK errors in one type the agent can catch; keep the original
