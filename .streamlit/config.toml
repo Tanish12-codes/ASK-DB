@@ -1,0 +1,30 @@
+# AskDB theme: neutral surfaces with one blue accent.
+#
+# Contrast ratios (WCAG 2.x formula), checked when the colours were chosen:
+#   textColor on backgroundColor           14.7 : 1   (AA body text needs 4.5)
+#   textColor on secondaryBackgroundColor  13.4 : 1
+#   primaryColor as link text on background 6.7 : 1
+#   white button label on primaryColor      6.7 : 1
+#   borderColor on both backgrounds        >= 3 : 1   (non-text UI needs 3)
+#   every chartCategoricalColors entry on white >= 4.9 : 1
+#
+# Locked to light mode ([theme] only) so these checked pairs are what users see.
+
+[theme]
+base = "light"
+primaryColor = "#1D4ED8"
+linkColor = "#1D4ED8"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F5F8"
+textColor = "#1F2937"
+borderColor = "#838C9A"
+baseRadius = "medium"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
+headingFontWeights = [600, 600, 600, 500, 500, 500]
+chartCategoricalColors = ["#1D4ED8", "#0E7C86", "#C2410C", "#7C3AED", "#B91C1C", "#4D7C0F", "#475569"]
+paddingTop = "2rem"
+paddingBottom = "2rem"
+
+[client]
+# The app has a single page; hide the developer toolbar from end users.
+toolbarMode = "minimal"
