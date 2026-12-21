@@ -236,12 +236,65 @@ def test_unknown_kind():
         srv.make_chart(["a", "b"], [["x", 1]], kind="radar")
 
 
+# --- explain ----------------------------------------------------------------
+
+LIMITED_PLAN = {
+    "Node Type": "Limit",
+    "Plan Rows": 1001,
+    "Total Cost": 40.0,
+    "Plans": [
+        {
+            "Node Type": "Hash Join",
+            "Plan Rows": 9_000_000,
+            "Total Cost": 250_000.0,
+            "Plans": [{"Node Type": "Seq Scan", "Plan Rows": 100_000, "Total Cost": 2_000.0}],
+        }
+    ],
+}
+
+
+def test_summarize_plan_looks_under_the_guards_limit():
+    assert srv.summarize_plan(LIMITED_PLAN) == (9_000_000.0, 250_000.0)
+
+
+def test_summarize_plan_without_limit():
+    assert srv.summarize_plan({"Node Type": "Seq Scan", "Plan Rows": 7, "Total Cost": 3.5}) == (7.0, 3.5)
+
+
+def test_explain_runs_only_guard_normalized_sql(monkeypatch, settings):
+    seen = []
+
+    def fake_fetch(sql, params=None):
+        seen.append(sql)
+        return ["QUERY PLAN"], [([{"Plan": LIMITED_PLAN}],)]
+
+    monkeypatch.setattr(srv, "_fetch", fake_fetch)
+    res = srv.explain("select * from orders -- note")
+    assert res == {"rows": 9_000_000.0, "total_cost": 250_000.0, "error": None}
+    assert seen == ["EXPLAIN (FORMAT JSON) SELECT * FROM orders LIMIT 4"]
+
+
+def test_explain_accepts_json_text(monkeypatch, settings):
+    monkeypatch.setattr(srv, "_fetch", lambda sql, params=None: (["QUERY PLAN"], [('[{"Plan": {"Plan Rows": 2}}]',)]))
+    assert srv.explain("SELECT 1")["rows"] == 2.0
+
+
+def test_explain_blocked_never_touches_db(db):
+    res = srv.explain("DELETE FROM orders")
+    assert res["error"].startswith("blocked by SQL guard") and db.calls == []
+
+
+def test_explain_db_error(monkeypatch, settings):
+    monkeypatch.setattr(srv, "_fetch", FakeDB(error=RuntimeError('relation "nope" does not exist')))
+    assert srv.explain("SELECT * FROM nope")["error"].startswith("RuntimeError: relation")
+
+
 # --- MCP registration -------------------------------------------------------
 
 
 def test_all_tools_registered_as_read_only():
     tools = {t.name: t for t in asyncio.run(srv.mcp.list_tools())}
-    assert set(tools) == {"list_tables", "describe_table", "sample_rows", "run_sql", "make_chart"}
+    assert set(tools) == {"list_tables", "describe_table", "sample_rows", "run_sql", "make_chart", "explain"}
     # by_alias: the field is read_only_hint in mcp 2.x, readOnlyHint on the wire
     assert all(t.annotations.model_dump(by_alias=True)["readOnlyHint"] for t in tools.values())
     assert tools["run_sql"].model_dump(by_alias=True)["inputSchema"]["required"] == ["sql"]
