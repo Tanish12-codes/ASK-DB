@@ -8,6 +8,7 @@ environment.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -30,6 +31,9 @@ class Settings:
     # relative (seq_page_cost = 1 per 8 kB page read sequentially), so 100k is
     # roughly a sequential read of ~800 MB: far beyond any normal Olist query.
     approval_cost_threshold: float = 100_000.0
+    # Schema the tools explore and queries run in (search_path). "public" for
+    # Olist; the BIRD harness sets one schema per BIRD database.
+    db_schema: str = "public"
 
 
 def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
@@ -64,6 +68,18 @@ def _float_env(name: str, default: float, *, minimum: float = 0.0) -> float:
     return value
 
 
+# Lower-case identifiers only: the name goes into the connection's
+# search_path option unquoted, where Postgres folds case anyway.
+_SCHEMA = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+
+
+def _schema_env() -> str:
+    raw = (os.getenv("DB_SCHEMA") or "public").strip()
+    if not _SCHEMA.match(raw):
+        raise ValueError(f"DB_SCHEMA must be a lower-case identifier (a-z, 0-9, _), got {raw!r}")
+    return raw
+
+
 def load_settings() -> Settings:
     """Build Settings from the current environment, without caching.
 
@@ -84,6 +100,7 @@ def load_settings() -> Settings:
         row_limit=_int_env("ROW_LIMIT", 1000, minimum=1),
         statement_timeout_ms=_int_env("STATEMENT_TIMEOUT_MS", 15_000, minimum=1),
         approval_cost_threshold=_float_env("APPROVAL_COST_THRESHOLD", 100_000.0),
+        db_schema=_schema_env(),
     )
 
 
