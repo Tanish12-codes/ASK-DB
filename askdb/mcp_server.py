@@ -234,6 +234,7 @@ class ExplainResult(TypedDict):
     rows: float  # largest row estimate of any plan node
     total_cost: float  # planner's total cost of the work below the guard's LIMIT
     error: str | None
+    join_fanout: float  # largest join estimate / largest table scan estimate (1.0 = no growth)
 
 
 def _plan_nodes(node: dict) -> list[dict]:
@@ -265,9 +266,30 @@ def summarize_plan(plan: dict) -> tuple[float, float]:
     return rows, float(costed.get("Total Cost", 0.0))
 
 
+_JOIN_NODES = frozenset({"Nested Loop", "Hash Join", "Merge Join"})
+
+
+def plan_fanout(plan: dict) -> float:
+    """How much the joins multiply rows: largest join estimate divided by the
+    largest table-scan estimate (1.0 when there are no joins).
+
+    A correct join usually yields at most as many rows as its biggest input
+    (orders -> order_items gives one row per item). A join that yields far
+    more is typically a missing or wrong join condition, or a many-to-many
+    join that counts things several times. Aggregates on top hide this from
+    the result, but the plan still shows it.
+    """
+    nodes = _plan_nodes(plan)
+    joins = [float(n.get("Plan Rows", 0)) for n in nodes if n.get("Node Type") in _JOIN_NODES]
+    scans = [float(n.get("Plan Rows", 0)) for n in nodes if "Relation Name" in n]
+    if not joins or not scans:
+        return 1.0
+    return max(joins) / max(max(scans), 1.0)
+
+
 @mcp.tool(annotations=_READ_ONLY)
 def explain(sql: str) -> ExplainResult:
-    """Planner estimates for `sql` without running it: {"rows", "total_cost", "error"}.
+    """Planner estimates for `sql` without running it: {"rows", "total_cost", "error", "join_fanout"}.
 
     The SQL goes through the guard exactly as in run_sql, and EXPLAIN is run
     on the guard's normalized SQL only, so the plan describes the query that
@@ -275,7 +297,7 @@ def explain(sql: str) -> ExplainResult:
     """
     verdict = guard.check(sql, default_limit=get_settings().row_limit + 1)
     if not verdict.allowed:
-        return ExplainResult(rows=0.0, total_cost=0.0, error=f"blocked by SQL guard: {verdict.reason}")
+        return ExplainResult(rows=0.0, total_cost=0.0, error=f"blocked by SQL guard: {verdict.reason}", join_fanout=1.0)
     try:
         _, rows = _fetch(f"EXPLAIN (FORMAT JSON) {verdict.normalized_sql}")
         plan = rows[0][0]
@@ -284,9 +306,10 @@ def explain(sql: str) -> ExplainResult:
 
             plan = json.loads(plan)
         est_rows, cost = summarize_plan(plan[0]["Plan"])
+        fanout = plan_fanout(plan[0]["Plan"])
     except Exception as exc:
-        return ExplainResult(rows=0.0, total_cost=0.0, error=_error_text(exc))
-    return ExplainResult(rows=est_rows, total_cost=cost, error=None)
+        return ExplainResult(rows=0.0, total_cost=0.0, error=_error_text(exc), join_fanout=1.0)
+    return ExplainResult(rows=est_rows, total_cost=cost, error=None, join_fanout=fanout)
 
 
 # --- charts -----------------------------------------------------------------

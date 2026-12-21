@@ -247,7 +247,9 @@ LIMITED_PLAN = {
             "Node Type": "Hash Join",
             "Plan Rows": 9_000_000,
             "Total Cost": 250_000.0,
-            "Plans": [{"Node Type": "Seq Scan", "Plan Rows": 100_000, "Total Cost": 2_000.0}],
+            "Plans": [
+                {"Node Type": "Seq Scan", "Relation Name": "orders", "Plan Rows": 100_000, "Total Cost": 2_000.0}
+            ],
         }
     ],
 }
@@ -270,7 +272,7 @@ def test_explain_runs_only_guard_normalized_sql(monkeypatch, settings):
 
     monkeypatch.setattr(srv, "_fetch", fake_fetch)
     res = srv.explain("select * from orders -- note")
-    assert res == {"rows": 9_000_000.0, "total_cost": 250_000.0, "error": None}
+    assert res == {"rows": 9_000_000.0, "total_cost": 250_000.0, "error": None, "join_fanout": 90.0}
     assert seen == ["EXPLAIN (FORMAT JSON) SELECT * FROM orders LIMIT 4"]
 
 
@@ -287,6 +289,22 @@ def test_explain_blocked_never_touches_db(db):
 def test_explain_db_error(monkeypatch, settings):
     monkeypatch.setattr(srv, "_fetch", FakeDB(error=RuntimeError('relation "nope" does not exist')))
     assert srv.explain("SELECT * FROM nope")["error"].startswith("RuntimeError: relation")
+
+
+def test_plan_fanout():
+    assert srv.plan_fanout(LIMITED_PLAN) == 90.0
+    # no join -> no fan-out
+    assert srv.plan_fanout({"Node Type": "Seq Scan", "Relation Name": "t", "Plan Rows": 5}) == 1.0
+    # one-to-many join that doesn't exceed its biggest input
+    ok_join = {
+        "Node Type": "Hash Join",
+        "Plan Rows": 1000,
+        "Plans": [
+            {"Node Type": "Seq Scan", "Relation Name": "order_items", "Plan Rows": 1000},
+            {"Node Type": "Hash", "Plans": [{"Node Type": "Seq Scan", "Relation Name": "orders", "Plan Rows": 400}]},
+        ],
+    }
+    assert srv.plan_fanout(ok_join) == 1.0
 
 
 # --- MCP registration -------------------------------------------------------
