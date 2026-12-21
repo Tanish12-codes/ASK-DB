@@ -413,7 +413,7 @@ def flaky(monkeypatch):
 
 def test_retries_twice_then_succeeds(flaky):
     install, sleeps = flaky
-    fake = install([_gemini_error(503), _gemini_error(429)])
+    fake = install([_gemini_error(503), _gemini_error(502)])
     r = llm.chat([{"role": "user", "content": "q"}])
     assert r.text == "ok" and r.retries == 2 and fake.calls == 3
     assert len(sleeps) == 2 and 0.5 <= sleeps[0] <= 1.0 and 1.0 <= sleeps[1] <= 2.0  # exponential, jittered
@@ -457,3 +457,117 @@ def test_is_transient(exc, transient):
 
 def test_backoff_is_capped():
     assert all(llm.backoff_s(n) <= llm.BACKOFF_CAP_S for n in range(10))
+
+
+# --- rate limits ----------------------------------------------------------------
+
+
+def _gemini_429(retry_delay=None, quota="GenerateRequestsPerMinutePerProjectPerModel-FreeTier"):
+    from google.genai import errors
+
+    details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": quota}]}]
+    if retry_delay is not None:
+        details.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry_delay})
+    body = {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED", "details": details}}
+    return errors.ClientError(429, body)
+
+
+def _header_429(headers):
+    exc = _sdk_error(429)
+    exc.response = NS(headers=headers)
+    return exc
+
+
+@pytest.mark.parametrize(
+    ("exc", "hint"),
+    [
+        (_gemini_429("37s"), 37.0),
+        (_gemini_429("1.5s"), 1.5),
+        (_gemini_429(None), None),
+        (_header_429({"retry-after": "12"}), 12.0),
+        (_header_429({"retry-after-ms": "2500"}), 2.5),
+        (_header_429({}), None),
+        (ValueError("x"), None),
+    ],
+)
+def test_retry_hint(exc, hint):
+    assert llm.retry_hint_s(exc) == hint
+
+
+def test_429_honours_gemini_retry_delay(flaky):
+    install, sleeps = flaky
+    fake = install([_gemini_429("37s")])
+    assert llm.chat([{"role": "user", "content": "q"}]).retries == 1 and fake.calls == 2
+    assert 37.2 <= sleeps[0] <= 38.0
+
+
+def test_retry_hint_is_capped(flaky):
+    install, sleeps = flaky
+    install([_gemini_429("3600s")])
+    llm.chat([{"role": "user", "content": "q"}])
+    assert sleeps == [llm.MAX_RETRY_WAIT_S]
+
+
+def test_429_without_hint_uses_long_schedule(flaky):
+    install, sleeps = flaky
+    install([_gemini_429(None)] * 3)
+    llm.chat([{"role": "user", "content": "q"}])
+    for got, base in zip(sleeps, (10, 20, 40), strict=True):
+        assert base * 0.9 <= got <= base * 1.1
+
+
+def test_daily_quota_is_not_retried(flaky):
+    install, sleeps = flaky
+    fake = install([_gemini_429("30s", quota="GenerateRequestsPerDayPerProjectPerModel-FreeTier")])
+    with pytest.raises(LLMError, match="429"):
+        llm.chat([{"role": "user", "content": "q"}])
+    assert fake.calls == 1 and sleeps == []
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        self.now += s
+
+
+def test_pacer_spaces_calls(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(llm, "_clock", clock)
+    monkeypatch.setattr(llm, "_sleep", clock.sleep)
+    pacer = llm.RatePacer(3)
+    starts = []
+    for _ in range(7):
+        pacer.acquire()
+        starts.append(clock.now)
+        clock.now += 1.0  # each call takes a second
+    # 3 per minute: calls 4 and 7 wait for the window to slide.
+    assert starts[:3] == [1000.0, 1001.0, 1002.0]
+    assert starts[3] == 1060.0 and starts[6] == 1120.0
+    for i in range(len(starts)):
+        assert sum(1 for t in starts if starts[i] <= t < starts[i] + 60) <= 3
+
+
+def test_pacing_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("LLM_MAX_RPM", raising=False)
+    assert llm._get_pacer() is None
+    monkeypatch.setenv("LLM_MAX_RPM", "15")
+    assert llm._get_pacer().rpm == 15 and llm._get_pacer() is llm._get_pacer()
+    monkeypatch.setenv("LLM_MAX_RPM", "lots")
+    with pytest.raises(LLMError, match="LLM_MAX_RPM"):
+        llm._get_pacer()
+
+
+def test_chat_uses_pacer(flaky, monkeypatch):
+    install, _ = flaky
+    install([])
+    seen = []
+    monkeypatch.setattr(llm, "_get_pacer", lambda: NS(acquire=lambda: seen.append(1)))
+    llm.chat([{"role": "user", "content": "q"}])
+    assert seen == [1]
