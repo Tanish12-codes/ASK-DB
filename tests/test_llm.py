@@ -1,0 +1,288 @@
+"""Tests for the provider-agnostic LLM layer.
+
+No network: request builders and response parsers are pure functions, and
+``chat()`` is exercised with the SDK call replaced by a fake.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import SimpleNamespace as NS
+
+import pytest
+
+from askdb import llm
+from askdb.llm import LLMError, Pricing, ToolCall
+
+TOOLS = [
+    {
+        "name": "run_sql",
+        "description": "Run a read-only query",
+        "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
+    }
+]
+
+# One full tool round trip in the neutral format.
+CONVERSATION = [
+    {"role": "user", "content": "How many orders?"},
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "name": "run_sql", "args": {"sql": "SELECT 1"}}]},
+    {"role": "tool", "tool_call_id": "c1", "name": "run_sql", "content": {"rows": [[1]]}},
+    {"role": "user", "content": "Thanks"},
+]
+
+
+@dataclass(frozen=True)
+class FakeSettings:
+    llm_provider: str = "openai"
+    llm_model: str | None = None
+
+
+@pytest.fixture(autouse=True)
+def _no_prices(monkeypatch):
+    for var in ("LLM_PRICE_INPUT_USD_PER_MTOK", "LLM_PRICE_OUTPUT_USD_PER_MTOK", "USD_TO_INR"):
+        monkeypatch.delenv(var, raising=False)
+
+
+# --- pricing ----------------------------------------------------------------
+
+
+def test_cost_uses_configured_prices():
+    p = Pricing(input_usd_per_mtok=2.0, output_usd_per_mtok=10.0, usd_to_inr=80.0)
+    # (1M * 2 + 0.5M * 10) / 1M = 7 USD -> 560 INR
+    assert p.cost_inr(1_000_000, 500_000) == pytest.approx(560.0)
+
+
+def test_missing_price_means_unpriced_not_free():
+    p = Pricing(input_usd_per_mtok=2.0, output_usd_per_mtok=None, usd_to_inr=80.0)
+    assert not p.complete
+    assert p.cost_inr(1000, 1000) == 0.0
+
+
+def test_pricing_from_env(monkeypatch):
+    monkeypatch.setenv("LLM_PRICE_INPUT_USD_PER_MTOK", "1")
+    monkeypatch.setenv("LLM_PRICE_OUTPUT_USD_PER_MTOK", "4")
+    monkeypatch.setenv("USD_TO_INR", "50")
+    assert llm.load_pricing() == Pricing(1.0, 4.0, 50.0)
+
+
+@pytest.mark.parametrize("value", ["abc", "-1"])
+def test_bad_price_env_raises(monkeypatch, value):
+    monkeypatch.setenv("USD_TO_INR", value)
+    with pytest.raises(LLMError, match="USD_TO_INR"):
+        llm.load_pricing()
+
+
+# --- OpenAI -----------------------------------------------------------------
+
+
+def test_openai_request_shape():
+    req = llm.to_openai_request(CONVERSATION, TOOLS, "be precise", 0.0, "m")
+    msgs = req["messages"]
+    assert msgs[0] == {"role": "system", "content": "be precise"}
+    assert msgs[2]["tool_calls"][0] == {
+        "id": "c1",
+        "type": "function",
+        "function": {"name": "run_sql", "arguments": '{"sql": "SELECT 1"}'},
+    }
+    assert msgs[3] == {"role": "tool", "tool_call_id": "c1", "content": '{"rows": [[1]]}'}
+    assert req["tools"][0]["function"]["parameters"]["required"] == ["sql"]
+
+
+def test_openai_request_without_tools_or_system():
+    req = llm.to_openai_request([{"role": "user", "content": "hi"}], None, None, 0.2, "m")
+    assert "tools" not in req
+    assert req["messages"] == [{"role": "user", "content": "hi"}]
+    assert req["temperature"] == 0.2
+
+
+def _openai_resp(content=None, tool_calls=None):
+    return NS(
+        model="gpt-x",
+        choices=[NS(message=NS(content=content, tool_calls=tool_calls))],
+        usage=NS(prompt_tokens=11, completion_tokens=7),
+    )
+
+
+def test_openai_response_text_and_usage():
+    r = llm.from_openai_response(_openai_resp(content="42"))
+    assert (r.text, r.input_tokens, r.output_tokens, r.model) == ("42", 11, 7, "gpt-x")
+    assert r.tool_calls == []
+
+
+def test_openai_response_tool_calls():
+    call = NS(id="c9", function=NS(name="run_sql", arguments='{"sql": "SELECT 2"}'))
+    r = llm.from_openai_response(_openai_resp(tool_calls=[call]))
+    assert r.text == ""
+    assert r.tool_calls == [ToolCall(name="run_sql", args={"sql": "SELECT 2"}, id="c9")]
+
+
+def test_openai_malformed_arguments_do_not_crash():
+    call = NS(id="c9", function=NS(name="run_sql", arguments="{not json"))
+    r = llm.from_openai_response(_openai_resp(tool_calls=[call]))
+    assert r.tool_calls[0].args == {"_raw_arguments": "{not json"}
+
+
+# --- Claude -----------------------------------------------------------------
+
+
+def test_claude_request_shape():
+    req = llm.to_claude_request(CONVERSATION, TOOLS, "be precise", 0.0, "m")
+    assert req["system"] == "be precise"
+    assert req["max_tokens"] == llm.CLAUDE_MAX_TOKENS
+    msgs = req["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "user"]
+    assert msgs[1]["content"] == [{"type": "tool_use", "id": "c1", "name": "run_sql", "input": {"sql": "SELECT 1"}}]
+    assert msgs[2]["content"][0]["type"] == "tool_result"
+    assert msgs[2]["content"][0]["tool_use_id"] == "c1"
+    assert req["tools"][0]["input_schema"] == TOOLS[0]["parameters"]
+    # internal bookkeeping key must not leak into the request
+    assert all("_tool_results" not in m for m in msgs)
+
+
+def test_claude_merges_parallel_tool_results():
+    convo = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                ToolCall("list_tables", {}, "a"),
+                ToolCall("describe_table", {"table": "orders"}, "b"),
+            ],
+        },
+        {"role": "tool", "tool_call_id": "a", "name": "list_tables", "content": ["orders"]},
+        {"role": "tool", "tool_call_id": "b", "name": "describe_table", "content": []},
+    ]
+    msgs = llm.to_claude_request(convo, None, None, 0.0, "m")["messages"]
+    assert len(msgs) == 3
+    assert [b["tool_use_id"] for b in msgs[2]["content"]] == ["a", "b"]
+
+
+def test_claude_response_mixed_blocks():
+    resp = NS(
+        model="claude-x",
+        content=[
+            NS(type="text", text="Let me check. "),
+            NS(type="tool_use", id="t1", name="run_sql", input={"sql": "SELECT 3"}),
+        ],
+        usage=NS(input_tokens=20, output_tokens=5),
+    )
+    r = llm.from_claude_response(resp)
+    assert r.text == "Let me check. "
+    assert r.tool_calls == [ToolCall("run_sql", {"sql": "SELECT 3"}, "t1")]
+    assert (r.input_tokens, r.output_tokens) == (20, 5)
+
+
+# --- Gemini -----------------------------------------------------------------
+
+
+def test_gemini_request_shape():
+    req = llm.to_gemini_request(CONVERSATION, TOOLS, "be precise", 0.0, "gm")
+    contents = req["contents"]
+    assert [c.role for c in contents] == ["user", "model", "user", "user"]
+    fc = contents[1].parts[0].function_call
+    assert (fc.name, fc.args, fc.id) == ("run_sql", {"sql": "SELECT 1"}, "c1")
+    fr = contents[2].parts[0].function_response
+    assert fr.name == "run_sql" and fr.response == {"result": {"rows": [[1]]}}
+    cfg = req["config"]
+    assert cfg.system_instruction == "be precise"
+    assert cfg.automatic_function_calling.disable is True
+    assert cfg.tools[0].function_declarations[0].name == "run_sql"
+
+
+def test_gemini_response_skips_thoughts_and_counts_them_as_output():
+    resp = NS(
+        model_version="gemini-x",
+        candidates=[
+            NS(
+                content=NS(
+                    parts=[
+                        NS(text="thinking...", thought=True, function_call=None),
+                        NS(text="Answer", thought=None, function_call=None),
+                        NS(text=None, thought=None, function_call=NS(name="run_sql", args={"sql": "S"}, id=None)),
+                    ]
+                )
+            )
+        ],
+        usage_metadata=NS(prompt_token_count=30, candidates_token_count=8, thoughts_token_count=12),
+    )
+    r = llm.from_gemini_response(resp, "fallback")
+    assert r.text == "Answer"
+    assert r.tool_calls == [ToolCall("run_sql", {"sql": "S"}, "")]
+    assert (r.input_tokens, r.output_tokens, r.model) == (30, 20, "gemini-x")
+
+
+def test_gemini_response_with_no_candidates():
+    resp = NS(model_version=None, candidates=None, usage_metadata=None)
+    r = llm.from_gemini_response(resp, "gm")
+    assert (r.text, r.tool_calls, r.input_tokens, r.model) == ("", [], 0, "gm")
+
+
+# --- chat() dispatch --------------------------------------------------------
+
+
+def test_chat_dispatches_and_fills_cost(monkeypatch):
+    monkeypatch.setattr(llm, "_settings", lambda: FakeSettings("openai", None))
+    seen = {}
+
+    def fake_call(request):
+        seen.update(request)
+        return _openai_resp(content="ok")
+
+    monkeypatch.setattr(
+        llm, "_PROVIDERS", {**llm._PROVIDERS, "openai": (llm.to_openai_request, fake_call, llm._PROVIDERS["openai"][2])}
+    )
+    monkeypatch.setenv("LLM_PRICE_INPUT_USD_PER_MTOK", "1000000")  # 1 USD per token, for easy maths
+    monkeypatch.setenv("LLM_PRICE_OUTPUT_USD_PER_MTOK", "0")
+    monkeypatch.setenv("USD_TO_INR", "2")
+
+    r = llm.chat([{"role": "user", "content": "q"}], system="s")
+    assert seen["model"] == llm.DEFAULT_MODELS["openai"]
+    assert r.text == "ok" and r.provider == "openai"
+    assert r.priced is True
+    assert r.cost_inr == pytest.approx(22.0)  # 11 input tokens * 1 USD * 2
+    assert r.latency_ms >= 0
+
+
+def test_chat_uses_configured_model(monkeypatch):
+    monkeypatch.setattr(llm, "_settings", lambda: FakeSettings("claude", "my-model"))
+    seen = {}
+
+    def fake_call(request):
+        seen.update(request)
+        return NS(model="my-model", content=[], usage=NS(input_tokens=1, output_tokens=1))
+
+    monkeypatch.setattr(
+        llm, "_PROVIDERS", {**llm._PROVIDERS, "claude": (llm.to_claude_request, fake_call, llm._PROVIDERS["claude"][2])}
+    )
+    r = llm.chat([{"role": "user", "content": "q"}])
+    assert seen["model"] == "my-model"
+    assert r.priced is False and r.cost_inr == 0.0
+
+
+def test_chat_wraps_sdk_errors(monkeypatch):
+    monkeypatch.setattr(llm, "_settings", lambda: FakeSettings("openai", None))
+
+    def boom(request):
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(
+        llm, "_PROVIDERS", {**llm._PROVIDERS, "openai": (llm.to_openai_request, boom, llm._PROVIDERS["openai"][2])}
+    )
+    with pytest.raises(LLMError, match="openai call failed: TimeoutError") as info:
+        llm.chat([{"role": "user", "content": "q"}])
+    assert isinstance(info.value.__cause__, TimeoutError)
+
+
+def test_unknown_provider(monkeypatch):
+    monkeypatch.setattr(llm, "_settings", lambda: FakeSettings("mystery", None))
+    with pytest.raises(LLMError, match="unknown LLM provider"):
+        llm.chat([{"role": "user", "content": "q"}])
+
+
+@pytest.mark.parametrize("provider", ["gemini", "openai", "claude"])
+def test_missing_api_key_is_a_clear_error(monkeypatch, provider):
+    llm._client.cache_clear()
+    monkeypatch.delenv(llm.API_KEY_ENV[provider], raising=False)
+    with pytest.raises(LLMError, match=llm.API_KEY_ENV[provider]):
+        llm._client(provider)
