@@ -1,8 +1,19 @@
-"""Runtime configuration loaded from environment variables (.env)."""
+"""Runtime configuration loaded from environment variables (.env).
+
+All tunables live in one immutable ``Settings`` object so every module reads the
+same values, and tests can build their own ``Settings`` without touching the
+environment.
+"""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from functools import lru_cache
+
+from dotenv import load_dotenv
+
+PROVIDERS = ("gemini", "openai", "claude")
 
 
 @dataclass(frozen=True)
@@ -13,8 +24,57 @@ class Settings:
     max_retries: int = 3  # self-correction attempts
     approval_row_estimate: int = 1_000_000  # EXPLAIN estimate above this -> HITL approval
     trace_dir: str = "traces"
+    row_limit: int = 1000  # LIMIT the guard enforces on every query
+    statement_timeout_ms: int = 15_000  # per-query timeout set on the session
 
 
+def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
+    """Read an integer env var.
+
+    Fails loudly on garbage instead of silently falling back: a typo in
+    MAX_RETRIES should not quietly change how the agent behaves.
+    """
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip().replace("_", ""))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def load_settings() -> Settings:
+    """Build Settings from the current environment, without caching.
+
+    Tests call this directly after setting env vars with ``monkeypatch``.
+    """
+    provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
+    if provider not in PROVIDERS:
+        raise ValueError(f"LLM_PROVIDER must be one of {PROVIDERS}, got {provider!r}")
+
+    return Settings(
+        llm_provider=provider,
+        # An empty LLM_MODEL= line in .env means "use the provider default".
+        llm_model=(os.getenv("LLM_MODEL") or "").strip() or None,
+        database_url=(os.getenv("DATABASE_URL") or "").strip(),
+        max_retries=_int_env("MAX_RETRIES", 3),
+        approval_row_estimate=_int_env("APPROVAL_ROW_ESTIMATE", 1_000_000),
+        trace_dir=(os.getenv("TRACE_DIR") or "traces").strip(),
+        row_limit=_int_env("ROW_LIMIT", 1000, minimum=1),
+        statement_timeout_ms=_int_env("STATEMENT_TIMEOUT_MS", 15_000, minimum=1),
+    )
+
+
+@lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Read Settings from the environment (python-dotenv). Cached after first call."""
-    raise NotImplementedError
+    """Read Settings from the environment (python-dotenv). Cached after first call.
+
+    ``load_dotenv(override=False)`` never replaces variables already set in the
+    real environment, so deployment secrets win over a stray local .env file.
+    Call ``get_settings.cache_clear()`` to force a reload.
+    """
+    load_dotenv(override=False)
+    return load_settings()
