@@ -539,3 +539,9 @@ def test_error_hint(problem, hint):
 
 def test_writer_prompt_mentions_text_codes():
     assert "quoted literal" in prompts.SQL_WRITER_SYSTEM
+
+
+def test_writer_prompt_has_answer_shape_rules():
+    text = prompts.SQL_WRITER_SYSTEM
+    assert "exactly the columns the question asks for" in text
+    assert "LIMIT only when" in text
