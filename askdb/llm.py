@@ -62,6 +62,9 @@ class ToolCall:
     name: str
     args: dict[str, Any]
     id: str = ""  # provider's call id; needed to send the tool result back
+    # Gemini thinking models sign each function_call part; the signature must
+    # be sent back unchanged when the turn is replayed. Other providers: None.
+    signature: bytes | None = None
 
 
 @dataclass
@@ -75,6 +78,11 @@ class LLMResponse:
     model: str = ""
     provider: str = ""
     priced: bool = False  # False -> no prices configured, cost_inr is not meaningful
+    # The provider's own reply parts, for providers that need them replayed
+    # exactly (Gemini thought signatures on text and call parts). Callers put
+    # this on the assistant message as "provider_parts"; only the matching
+    # provider's converter reads it. {"provider": str, "parts": [dict, ...]}
+    provider_parts: dict[str, Any] | None = None
 
 
 # --- pricing ----------------------------------------------------------------
@@ -303,11 +311,21 @@ def to_gemini_request(messages, tools, system, temperature, model) -> dict[str, 
     for m in messages:
         role = m["role"]
         if role == "assistant":
-            parts = []
-            if m.get("content"):
-                parts.append(types.Part(text=_as_text(m["content"])))
-            for c in _tool_calls_of(m):
-                parts.append(types.Part(function_call=types.FunctionCall(name=c.name, args=c.args, id=c.id or None)))
+            raw = m.get("provider_parts")
+            if isinstance(raw, dict) and raw.get("provider") == "gemini" and raw.get("parts"):
+                # Replay the model's own parts: same order, signatures intact.
+                parts = [types.Part.model_validate(p) for p in raw["parts"]]
+            else:
+                parts = []
+                if m.get("content"):
+                    parts.append(types.Part(text=_as_text(m["content"])))
+                for c in _tool_calls_of(m):
+                    parts.append(
+                        types.Part(
+                            function_call=types.FunctionCall(name=c.name, args=c.args, id=c.id or None),
+                            thought_signature=getattr(c, "signature", None),
+                        )
+                    )
             contents.append(types.Content(role="model", parts=parts))
         elif role == "tool":
             part = types.Part(
@@ -355,7 +373,14 @@ def from_gemini_response(resp, model: str) -> LLMResponse:
     for part in parts:
         if part.function_call:
             fc = part.function_call
-            calls.append(ToolCall(name=fc.name, args=dict(fc.args or {}), id=fc.id or ""))
+            calls.append(
+                ToolCall(
+                    name=fc.name,
+                    args=dict(fc.args or {}),
+                    id=fc.id or "",
+                    signature=getattr(part, "thought_signature", None),
+                )
+            )
         elif part.text and not getattr(part, "thought", False):
             texts.append(part.text)
     usage = resp.usage_metadata
@@ -364,10 +389,18 @@ def from_gemini_response(resp, model: str) -> LLMResponse:
     return LLMResponse(
         text="".join(texts),
         tool_calls=calls,
+        provider_parts=_gemini_parts(parts),
         input_tokens=getattr(usage, "prompt_token_count", 0) or 0,
         output_tokens=output,
         model=getattr(resp, "model_version", None) or model,
     )
+
+
+def _gemini_parts(parts) -> dict[str, Any] | None:
+    """The reply's parts as plain dicts, for exact replay; None if not SDK parts."""
+    if not parts or not all(hasattr(p, "model_dump") for p in parts):
+        return None
+    return {"provider": "gemini", "parts": [p.model_dump(exclude_none=True) for p in parts]}
 
 
 def _call_gemini(request: dict[str, Any]):
