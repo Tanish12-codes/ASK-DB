@@ -2,13 +2,40 @@
 
 verifier routes back to sql_writer on error/suspicious result (attempt < max_retries).
 executor pauses for human approval (LangGraph interrupt) when the EXPLAIN estimate
-exceeds Settings.approval_row_estimate.
+exceeds Settings.approval_row_estimate or Settings.approval_cost_threshold.
+
+Why a graph instead of one big prompt or a free-running tool loop: each step
+has one job and a fixed place in the flow, so the expensive or risky parts
+(running SQL, retrying, asking a human) happen only where the graph allows
+them, and every step is traced on its own.
+
+    planner ──> sql_writer ──> executor ──> verifier ──> answer
+                    ^                          │
+                    └──── retry (with feedback)┘
+
+* planner     explores the schema with tools and writes a plan.
+* sql_writer  writes one query; on retries it sees what went wrong before.
+* executor    gets an EXPLAIN estimate, asks for approval if it is expensive,
+              then runs the query (always through the guard).
+* verifier    deterministic checks: DB/guard error, empty result, all-NULL
+              columns. No LLM call, so checking costs nothing.
+* answer      turns the result into a plain-English insight and a chart, or
+              says honestly why there is no answer.
 """
 
 from __future__ import annotations
 
+import json
+import re
+import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
+
+from askdb import llm, prompts, tracing
+from askdb import mcp_server as db
+from askdb.config import get_settings
+from askdb.llm import LLMError, LLMResponse, ToolCall
 
 
 class AgentState(TypedDict, total=False):
@@ -38,14 +65,493 @@ class Answer:
     cost: dict[str, float] = field(default_factory=dict)  # {"inr", "input_tokens", "output_tokens", "latency_ms"}
     run_id: str = ""
     ok: bool = True  # False if gave up after max retries / refused / not approved
+    # Set while the run is paused for approval: {"sql", "rows", "total_cost", "reasons"}.
+    # Resume with resume(run_id, approved=True/False).
+    pending_approval: dict | None = None
 
 
-def build_graph():
+# Tool rounds per LLM step. Enough to describe a few tables and peek at values;
+# a cap keeps a confused model from exploring forever.
+PLANNER_TOOL_ROUNDS = 6
+SQL_WRITER_TOOL_ROUNDS = 2
+MAX_TOOL_RESULT_CHARS = 8_000
+ANSWER_RESULT_ROWS = 50  # rows shown to the answer step
+
+EXPLORATION_TOOLS = [
+    {
+        "name": "describe_table",
+        "description": "Columns of a table with type, nullability, primary key and foreign key (table.column).",
+        "parameters": {
+            "type": "object",
+            "properties": {"table": {"type": "string", "description": "Table name"}},
+            "required": ["table"],
+        },
+    },
+    {
+        "name": "sample_rows",
+        "description": "First rows of a table (max 20), to see real values and formats.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "table": {"type": "string", "description": "Table name"},
+                "n": {"type": "integer", "description": "Number of rows, 1-20", "default": 5},
+            },
+            "required": ["table"],
+        },
+    },
+]
+
+
+# --- small helpers ----------------------------------------------------------
+
+
+def _trace(state: AgentState, step: str, **kw: Any) -> None:
+    tracing.record(tracing.make_record(state["run_id"], step, attempt=state.get("attempt", 0), **kw))
+
+
+def _trace_llm(state: AgentState, step: str, resp: LLMResponse, **detail: Any) -> None:
+    _trace(
+        state,
+        step,
+        provider=resp.provider,
+        model=resp.model,
+        input_tokens=resp.input_tokens,
+        output_tokens=resp.output_tokens,
+        cost_inr=resp.cost_inr,
+        latency_ms=resp.latency_ms,
+        detail={"priced": resp.priced, **detail},
+    )
+
+
+def _step(state: AgentState, entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Steps list with one more entry (nodes return the whole list)."""
+    return [*state.get("steps", []), {"attempt": state.get("attempt", 0), **entry}]
+
+
+def _run_tool(call: ToolCall) -> Any:
+    """Execute one exploration tool call. Errors are returned, not raised, so
+    the model can read them and try something else."""
+    try:
+        if call.name == "describe_table":
+            return db.describe_table(str(call.args["table"]))
+        if call.name == "sample_rows":
+            return db.sample_rows(str(call.args["table"]), int(call.args.get("n", 5)))
+        return {"error": f"unknown tool {call.name!r}"}
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _clip(value: Any) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    if len(text) > MAX_TOOL_RESULT_CHARS:
+        text = text[:MAX_TOOL_RESULT_CHARS] + " ...(truncated)"
+    return text
+
+
+def _chat_with_tools(
+    state: AgentState, step: str, system: str, messages: list[dict[str, Any]], max_rounds: int
+) -> tuple[LLMResponse, list[dict[str, Any]]]:
+    """Call the LLM, running any tool calls it makes, until it replies in text.
+
+    After ``max_rounds`` rounds of tool use the model is told to stop
+    exploring. Tools stay declared on that last call because some providers
+    reject a conversation containing tool calls when no tools are declared.
+    """
+    messages = list(messages)
+    for round_no in range(max_rounds + 1):
+        if round_no == max_rounds:
+            messages.append({"role": "user", "content": "Stop using tools now and give your final reply."})
+        resp = llm.chat(messages, tools=EXPLORATION_TOOLS, system=system)
+        _trace_llm(state, step, resp, round=round_no, tool_calls=[c.name for c in resp.tool_calls])
+        if not resp.tool_calls or round_no == max_rounds:
+            return resp, messages
+        messages.append({"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls})
+        for call in resp.tool_calls:
+            started = time.perf_counter()
+            result = _run_tool(call)
+            ok = not (isinstance(result, dict) and result.get("error"))
+            _trace(
+                state,
+                "tool",
+                latency_ms=round((time.perf_counter() - started) * 1000, 1),
+                ok=ok,
+                error=None if ok else str(result.get("error")),
+                detail={"tool": call.name, "args": call.args},
+            )
+            messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": _clip(result)})
+    raise AssertionError("unreachable")  # the loop always returns
+
+
+_SQL_BLOCK = re.compile(r"```(?:sql)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_sql(text: str) -> str:
+    """The query from a model reply: the first ``` block, else the whole text."""
+    match = _SQL_BLOCK.search(text or "")
+    sql = match.group(1) if match else (text or "")
+    return sql.strip().rstrip(";").strip()
+
+
+def _same_sql(a: str | None, b: str | None) -> bool:
+    return " ".join((a or "").lower().split()) == " ".join((b or "").lower().split())
+
+
+def suspicion(result: dict[str, Any] | None) -> str | None:
+    """Why a successful result looks wrong, or None if it looks fine.
+
+    Deliberately simple and cheap. Each check catches a common text-to-SQL
+    mistake: a filter on a misspelled value (no rows), or a join or column
+    that matched nothing (a column that is entirely NULL).
+    """
+    if not result or result.get("error"):
+        return None
+    if result.get("row_count", 0) == 0:
+        return "the query returned no rows; check filter values and their exact spelling/format"
+    rows = result.get("rows") or []
+    for i, col in enumerate(result.get("columns") or []):
+        if all(r[i] is None for r in rows):
+            return f"column {col!r} is NULL in every row; check the join or the column choice"
+    return None
+
+
+# --- nodes ------------------------------------------------------------------
+
+
+def planner(state: AgentState) -> AgentState:
+    try:
+        tables = db.list_tables()
+    except Exception as exc:
+        err = f"could not read the database schema: {type(exc).__name__}: {exc}"
+        _trace(state, "planner", ok=False, error=err)
+        return {"error": err, "verdict": "give_up", "steps": _step(state, {"step": "planner", "error": err})}
+
+    messages = [{"role": "user", "content": prompts.planner_user(state["question"], tables)}]
+    try:
+        resp, messages = _chat_with_tools(state, "planner", prompts.PLANNER_SYSTEM, messages, PLANNER_TOOL_ROUNDS)
+    except LLMError as exc:
+        _trace(state, "planner", ok=False, error=str(exc))
+        return {"error": str(exc), "verdict": "give_up", "steps": _step(state, {"step": "planner", "error": str(exc)})}
+
+    text = resp.text.strip()
+    plan, _, notes = text.partition("SCHEMA NOTES:")
+    return {
+        "plan": plan.replace("PLAN:", "", 1).strip() or text,
+        "schema_notes": notes.strip(),
+        "messages": messages,
+        "steps": _step(state, {"step": "planner", "summary": text}),
+    }
+
+
+def _feedback(state: AgentState) -> list[str]:
+    """What went wrong in earlier attempts, oldest first, from the step log."""
+    return [
+        f"Attempt {s['attempt'] + 1}: {s['sql']} -> {s['problem']}"
+        for s in state.get("steps", [])
+        if s.get("step") == "verifier" and s.get("verdict") == "retry"
+    ]
+
+
+def sql_writer(state: AgentState) -> AgentState:
+    plan = state.get("plan", "")
+    if state.get("schema_notes"):
+        plan = f"{plan}\n\nSCHEMA NOTES:\n{state['schema_notes']}"
+    messages = [{"role": "user", "content": prompts.sql_writer_user(state["question"], plan, _feedback(state))}]
+    try:
+        resp, messages = _chat_with_tools(
+            state, "sql_writer", prompts.SQL_WRITER_SYSTEM, messages, SQL_WRITER_TOOL_ROUNDS
+        )
+    except LLMError as exc:
+        # Retrying with feedback can't fix a provider outage; stop here.
+        _trace(state, "sql_writer", ok=False, error=str(exc))
+        return {
+            "error": str(exc),
+            "verdict": "give_up",
+            "steps": _step(state, {"step": "sql_writer", "error": str(exc)}),
+        }
+    sql = extract_sql(resp.text)
+    return {"sql": sql, "messages": messages, "steps": _step(state, {"step": "sql_writer", "sql": sql})}
+
+
+def _approved_before(state: AgentState, sql: str) -> bool:
+    """Approval is for one specific query: a retry with different SQL asks again."""
+    return any(
+        s.get("step") == "approval" and s.get("approved") and _same_sql(s.get("sql"), sql)
+        for s in state.get("steps", [])
+    )
+
+
+def executor(state: AgentState) -> AgentState:
+    from langgraph.types import interrupt
+
+    settings = get_settings()
+    sql = state.get("sql", "")
+    steps = state.get("steps", [])
+
+    started = time.perf_counter()
+    est = db.explain(sql)
+    _trace(
+        state,
+        "executor",
+        latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        ok=est["error"] is None,
+        error=est["error"],
+        detail={"phase": "explain", "sql": sql, "rows": est["rows"], "total_cost": est["total_cost"]},
+    )
+    if est["error"]:
+        # The guard or the planner already rejected it; running it would only
+        # hit the same error, so report this one.
+        result = db.QueryResult(columns=[], rows=[], row_count=0, truncated=False, error=est["error"])
+        return {
+            "result": result,
+            "error": est["error"],
+            "steps": _step(state, {"step": "executor", "sql": sql, "error": est["error"]}),
+        }
+
+    reasons = []
+    if est["rows"] > settings.approval_row_estimate:
+        reasons.append(f"about {est['rows']:,.0f} rows estimated (limit {settings.approval_row_estimate:,})")
+    if est["total_cost"] > settings.approval_cost_threshold:
+        reasons.append(f"planner cost {est['total_cost']:,.0f} (limit {settings.approval_cost_threshold:,.0f})")
+
+    if reasons and not _approved_before(state, sql):
+        # Pauses the graph here. When resumed, this node runs again from the
+        # top and interrupt() returns the human's decision instead.
+        decision = interrupt({"sql": sql, "rows": est["rows"], "total_cost": est["total_cost"], "reasons": reasons})
+        approved = bool(decision)
+        _trace(state, "approval", ok=approved, detail={"sql": sql, "approved": approved, "reasons": reasons})
+        steps = _step(state, {"step": "approval", "sql": sql, "approved": approved, "reasons": reasons})
+        if not approved:
+            return {"needs_approval": True, "approved": False, "result": None, "error": None, "steps": steps}
+        state = {**state, "steps": steps}
+
+    started = time.perf_counter()
+    result = db.run_sql(sql)
+    _trace(
+        state,
+        "executor",
+        latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        ok=result["error"] is None,
+        error=result["error"],
+        detail={"phase": "run", "sql": sql, "row_count": result["row_count"], "truncated": result["truncated"]},
+    )
+    entry = {"step": "executor", "sql": sql, "row_count": result["row_count"], "error": result["error"]}
+    return {
+        "result": result,
+        "error": result["error"],
+        "needs_approval": bool(reasons),
+        "approved": True if reasons else state.get("approved"),
+        "steps": _step(state, entry),
+    }
+
+
+def verifier(state: AgentState) -> AgentState:
+    settings = get_settings()
+    attempt = state.get("attempt", 0)
+    sql = state.get("sql", "")
+
+    if state.get("approved") is False and state.get("result") is None:
+        verdict, problem = "give_up", "the query was not approved"
+    else:
+        result = state.get("result") or {}
+        problem = result.get("error") or suspicion(result)
+        previous = [s for s in state.get("steps", []) if s.get("step") == "verifier"]
+        if problem and not result.get("error") and previous and _same_sql(previous[-1].get("sql"), sql):
+            # The writer saw the warning and kept the query on purpose: accept it
+            # (the answer step still passes the caveat on to the user).
+            verdict, problem = "ok", None
+        elif not problem:
+            verdict = "ok"
+        elif attempt < settings.max_retries:
+            verdict = "retry"
+        elif result.get("error"):
+            verdict = "give_up"
+        else:
+            verdict = "ok"  # suspicious but valid, out of retries: answer with a caveat
+
+    _trace(state, "verifier", ok=verdict == "ok", error=problem, detail={"verdict": verdict, "sql": sql})
+    update: AgentState = {
+        "verdict": verdict,
+        "error": problem,
+        "steps": _step(state, {"step": "verifier", "verdict": verdict, "sql": sql, "problem": problem}),
+    }
+    if verdict == "retry":
+        update["attempt"] = attempt + 1
+    return update
+
+
+def answer(state: AgentState) -> AgentState:
+    question = state["question"]
+    result = state.get("result") or {}
+
+    if state.get("approved") is False and not result:
+        insight = "I didn't run the query because it wasn't approved. Ask a narrower question to get a cheaper query."
+    elif state.get("verdict") != "ok":
+        tries = state.get("attempt", 0) + 1
+        insight = (
+            f"Sorry, I couldn't answer this reliably after {tries} attempt{'s' if tries != 1 else ''}. "
+            f"The last problem was: {state.get('error') or 'unknown error'}"
+        )
+    else:
+        insight = _insight(state, question, result)
+        chart = None
+        if result.get("rows"):
+            try:
+                chart = db.make_chart(result["columns"], result["rows"], kind="auto", title=question[:80])
+            except Exception as exc:  # a failed chart must not lose the answer
+                _trace(state, "answer", ok=False, error=f"chart failed: {exc}")
+        return {"insight": insight, "chart": chart, "steps": _step(state, {"step": "answer", "summary": insight})}
+
+    _trace(state, "answer", ok=False, error=state.get("error"))
+    return {"insight": insight, "chart": None, "steps": _step(state, {"step": "answer", "summary": insight})}
+
+
+def _insight(state: AgentState, question: str, result: dict[str, Any]) -> str:
+    caveat_parts = []
+    if result.get("truncated"):
+        caveat_parts.append(f"only the first {result['row_count']} rows were returned")
+    if (warn := suspicion(result)) is not None:
+        caveat_parts.append(warn)
+    caveat = "; ".join(caveat_parts) or None
+    shown = {
+        "columns": result.get("columns"),
+        "rows": (result.get("rows") or [])[:ANSWER_RESULT_ROWS],
+        "row_count": result.get("row_count"),
+    }
+    message = prompts.answer_user(question, json.dumps(shown, default=str), caveat)
+    try:
+        resp = llm.chat([{"role": "user", "content": message}], system=prompts.ANSWER_SYSTEM)
+    except LLMError as exc:
+        _trace(state, "answer", ok=False, error=str(exc))
+        # The data is still good; fall back to a plain statement about it.
+        return f"The query returned {result.get('row_count', 0)} row(s); see the chart and SQL for details."
+    _trace_llm(state, "answer", resp)
+    return resp.text.strip()
+
+
+# --- routing ----------------------------------------------------------------
+
+
+def _after_llm_step(state: AgentState) -> str:
+    return "answer" if state.get("verdict") == "give_up" else "next"
+
+
+def _after_verifier(state: AgentState) -> str:
+    return "sql_writer" if state.get("verdict") == "retry" else "answer"
+
+
+def build_graph(checkpointer=None):
     """Compile and return the LangGraph StateGraph (with a checkpointer for HITL interrupts)."""
-    raise NotImplementedError
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.graph import END, START, StateGraph
+
+    g = StateGraph(AgentState)
+    g.add_node("planner", planner)
+    g.add_node("sql_writer", sql_writer)
+    g.add_node("executor", executor)
+    g.add_node("verifier", verifier)
+    g.add_node("answer", answer)
+
+    g.add_edge(START, "planner")
+    g.add_conditional_edges("planner", _after_llm_step, {"next": "sql_writer", "answer": "answer"})
+    g.add_conditional_edges("sql_writer", _after_llm_step, {"next": "executor", "answer": "answer"})
+    g.add_edge("executor", "verifier")
+    g.add_conditional_edges("verifier", _after_verifier, {"sql_writer": "sql_writer", "answer": "answer"})
+    g.add_edge("answer", END)
+    # In-memory checkpoints are enough for one process (the Streamlit app);
+    # a paused run lives until the process restarts.
+    return g.compile(checkpointer=checkpointer or InMemorySaver())
+
+
+_graph = None
+
+
+def _get_graph():
+    global _graph
+    if _graph is None:
+        _graph = build_graph()
+    return _graph
+
+
+def _config(run_id: str) -> dict:
+    # Each node visit is one "step" for LangGraph's recursion limit; 3 retries
+    # need ~16, so 50 leaves headroom without allowing a runaway loop.
+    return {"configurable": {"thread_id": run_id}, "recursion_limit": 50}
+
+
+def _cost(run_id: str) -> dict[str, float]:
+    s = tracing.summarize(run_id)
+    llm_steps = [r for r in tracing.read(run_id) if r.get("provider")]
+    return {
+        "inr": s["cost_inr"],
+        "input_tokens": s["input_tokens"],
+        "output_tokens": s["output_tokens"],
+        "latency_ms": s["latency_ms"],
+        # False when any LLM step had no prices configured: "inr" is then a
+        # lower bound (often 0), not the real cost.
+        "priced": bool(llm_steps) and all(r["detail"].get("priced") for r in llm_steps),
+    }
+
+
+def _run(run_id: str, payload: Any, approve: bool | None) -> Answer:
+    from langgraph.types import Command
+
+    graph = _get_graph()
+    config = _config(run_id)
+    graph.invoke(payload, config)
+    while True:
+        snapshot = graph.get_state(config)
+        if not snapshot.interrupts:
+            break
+        if approve is None:
+            # Pause: hand the decision to the caller (the UI).
+            pending = snapshot.interrupts[0].value
+            values = snapshot.values
+            reasons = "; ".join(pending["reasons"])
+            return Answer(
+                insight=f"This query needs your approval before it runs: {reasons}.",
+                chart=None,
+                sql=pending["sql"],
+                steps=values.get("steps", []),
+                cost=_cost(run_id),
+                run_id=run_id,
+                ok=False,
+                pending_approval=pending,
+            )
+        graph.invoke(Command(resume=approve), config)
+
+    final = graph.get_state(config).values
+    return Answer(
+        insight=final.get("insight", ""),
+        chart=final.get("chart"),
+        sql=final.get("sql", ""),
+        steps=final.get("steps", []),
+        cost=_cost(run_id),
+        run_id=run_id,
+        ok=final.get("verdict") == "ok" and final.get("approved") is not False,
+    )
 
 
 def ask(question: str, *, approve: bool | None = None) -> Answer:
     """Answer `question` end-to-end. `approve` pre-answers the HITL prompt
     (None = surface it to the caller; the UI resumes the graph)."""
-    raise NotImplementedError
+    run_id = uuid.uuid4().hex
+    initial: AgentState = {
+        "run_id": run_id,
+        "question": question,
+        "attempt": 0,
+        "approved": None,
+        "needs_approval": False,
+        "verdict": None,
+        "steps": [],
+        "messages": [],
+    }
+    return _run(run_id, initial, approve)
+
+
+def resume(run_id: str, approved: bool) -> Answer:
+    """Continue a run paused for approval (Answer.pending_approval was set)."""
+    from langgraph.types import Command
+
+    # approve=None: the decision covers this query only. If a retry produces a
+    # different expensive query, the run pauses again and asks.
+    return _run(run_id, Command(resume=approved), approve=None)
