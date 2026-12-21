@@ -221,6 +221,65 @@ def run_sql(sql: str) -> QueryResult:
     )
 
 
+class ExplainResult(TypedDict):
+    rows: float  # largest row estimate of any plan node
+    total_cost: float  # planner's total cost of the work below the guard's LIMIT
+    error: str | None
+
+
+def _plan_nodes(node: dict) -> list[dict]:
+    """Flatten an EXPLAIN (FORMAT JSON) plan tree into a list of nodes."""
+    nodes = [node]
+    for child in node.get("Plans", []):
+        nodes.extend(_plan_nodes(child))
+    return nodes
+
+
+def summarize_plan(plan: dict) -> tuple[float, float]:
+    """(rows, total_cost) used for the approval gate, from one plan tree.
+
+    The guard puts a LIMIT on every query, so the top node is usually a Limit
+    whose estimates are capped by it: a 50-million-row join under LIMIT 1001
+    reports ~1001 rows and a fraction of its cost. To see the real size of
+    the query, we take:
+
+    - rows: the largest estimate of any node (catches huge joins and scans
+      even when they are aggregated away before the top)
+    - total_cost: the cost of the node under the outer Limit, i.e. the full
+      work if the limit does not stop it early (sorts and aggregates must
+      finish before the first row comes out, so this is often what runs)
+    """
+    rows = max(float(n.get("Plan Rows", 0)) for n in _plan_nodes(plan))
+    costed = plan
+    if plan.get("Node Type") == "Limit" and plan.get("Plans"):
+        costed = plan["Plans"][0]
+    return rows, float(costed.get("Total Cost", 0.0))
+
+
+@mcp.tool(annotations=_READ_ONLY)
+def explain(sql: str) -> ExplainResult:
+    """Planner estimates for `sql` without running it: {"rows", "total_cost", "error"}.
+
+    The SQL goes through the guard exactly as in run_sql, and EXPLAIN is run
+    on the guard's normalized SQL only, so the plan describes the query that
+    would actually execute. Plain EXPLAIN (no ANALYZE) never executes it.
+    """
+    verdict = guard.check(sql, default_limit=get_settings().row_limit + 1)
+    if not verdict.allowed:
+        return ExplainResult(rows=0.0, total_cost=0.0, error=f"blocked by SQL guard: {verdict.reason}")
+    try:
+        _, rows = _fetch(f"EXPLAIN (FORMAT JSON) {verdict.normalized_sql}")
+        plan = rows[0][0]
+        if isinstance(plan, str):  # some drivers return the JSON as text
+            import json
+
+            plan = json.loads(plan)
+        est_rows, cost = summarize_plan(plan[0]["Plan"])
+    except Exception as exc:
+        return ExplainResult(rows=0.0, total_cost=0.0, error=_error_text(exc))
+    return ExplainResult(rows=est_rows, total_cost=cost, error=None)
+
+
 # --- charts -----------------------------------------------------------------
 
 
