@@ -154,7 +154,7 @@ def test_describe_table_passes_name_as_parameter(monkeypatch, settings):
         "pk": False,
         "fk": "customers.customer_id",
     }
-    assert fake.calls[0][1] == ("orders",)  # bound, never formatted into SQL
+    assert fake.calls[0][1] == ("public", "orders")  # bound, never formatted into SQL
 
 
 def test_describe_unknown_table(monkeypatch, settings):
@@ -167,7 +167,7 @@ def test_sample_rows_goes_through_guard_with_clamped_n(db, monkeypatch):
     monkeypatch.setattr(srv, "get_settings", lambda: Settings(database_url="x", row_limit=1000))
     srv.sample_rows("orders", n=500)
     executed = db.calls[-1][0]
-    assert executed == 'SELECT * FROM public."orders" LIMIT 20'
+    assert executed == 'SELECT * FROM "public"."orders" LIMIT 20'
 
 
 def test_sample_rows_minimum_one(db):
@@ -298,3 +298,14 @@ def test_all_tools_registered_as_read_only():
     # by_alias: the field is read_only_hint in mcp 2.x, readOnlyHint on the wire
     assert all(t.annotations.model_dump(by_alias=True)["readOnlyHint"] for t in tools.values())
     assert tools["run_sql"].model_dump(by_alias=True)["inputSchema"]["required"] == ["sql"]
+
+
+def test_tools_use_configured_schema(monkeypatch):
+    s = Settings(database_url="x", row_limit=1000, db_schema="california_schools")
+    monkeypatch.setattr(srv, "get_settings", lambda: s)
+    fake = FakeDB(columns=["id"], rows=[(1,)], tables=("frpm",))
+    monkeypatch.setattr(srv, "_fetch", fake)
+    assert srv.list_tables() == ["frpm"]
+    assert fake.calls[0][1] == ("california_schools",)
+    srv.sample_rows("frpm", 3)
+    assert fake.calls[-1][0] == 'SELECT * FROM "california_schools"."frpm" LIMIT 3'
