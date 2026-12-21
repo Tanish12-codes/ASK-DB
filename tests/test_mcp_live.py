@@ -1,0 +1,60 @@
+"""Live checks of the MCP tools against a real Postgres.
+
+Skipped unless ASKDB_LIVE_DATABASE_URL points at the read-only role of a
+database that has the Olist tables loaded (``orders``, ``customers``), e.g.:
+
+    ASKDB_LIVE_DATABASE_URL=postgresql://askdb_ro:...@localhost:5432/olist pytest tests/test_mcp_live.py
+
+These verify what the unit tests cannot: the catalog queries, the connection
+options, and that the database itself refuses writes even without the guard.
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from askdb import mcp_server as srv
+from askdb.config import Settings
+
+LIVE_URL = os.getenv("ASKDB_LIVE_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not LIVE_URL, reason="ASKDB_LIVE_DATABASE_URL not set")
+
+
+@pytest.fixture(autouse=True)
+def live_settings(monkeypatch):
+    s = Settings(database_url=LIVE_URL or "", row_limit=5, statement_timeout_ms=2000)
+    monkeypatch.setattr(srv, "get_settings", lambda: s)
+    return s
+
+
+def test_metadata_tools():
+    assert {"orders", "customers"} <= set(srv.list_tables())
+    cols = {c["name"]: c for c in srv.describe_table("orders")}
+    assert cols["order_id"]["pk"] is True
+    assert cols["customer_id"]["fk"] == "customers.customer_id"
+
+
+def test_run_sql_truncates_at_row_limit():
+    res = srv.run_sql("SELECT * FROM orders")
+    assert res["error"] is None
+    assert res["row_count"] == 5 and res["truncated"] is True
+
+
+def test_db_errors_are_returned():
+    assert srv.run_sql("SELECT no_such_column FROM orders")["error"].startswith("UndefinedColumn")
+
+
+def test_statement_timeout_cancels_runaway_query():
+    res = srv.run_sql("SELECT count(*) FROM orders a, orders b, orders c")
+    assert res["error"].startswith("QueryCanceled")
+
+
+def test_connection_is_read_only_even_without_the_guard():
+    # Deliberately bypasses run_sql: the database must refuse on its own.
+    with pytest.raises(Exception, match="read-only transaction"):
+        srv._fetch("CREATE TABLE should_not_exist (i int)")
+    with srv._connect() as conn, conn.cursor() as cur:
+        cur.execute("SHOW statement_timeout")
+        assert cur.fetchone()[0] == "2s"
