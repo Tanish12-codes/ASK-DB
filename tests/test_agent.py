@@ -509,3 +509,33 @@ def test_history_does_not_bypass_approval(monkeypatch, fake_db):
 
 def test_feedback_is_a_trace_step():
     assert "feedback" in tracing.Step.__args__
+
+
+def test_text_vs_integer_error_reaches_writer_with_hint(monkeypatch, fake_db):
+    err = "UndefinedFunction: operator does not exist: text = integer\nHINT: No operator matches"
+    fake_db.results = deque([err_result(err), ok_result()])
+    fake_llm = use_llm(monkeypatch, sql_writer=[f"```sql\n{SQL_A}\n```", f"```sql\n{SQL_B}\n```"])
+    ans = agent.ask("q")
+    assert ans.ok
+    retry_prompt = fake_llm.calls_for(prompts.SQL_WRITER_SYSTEM)[1]["messages"][0]["content"]
+    assert "operator does not exist: text = integer" in retry_prompt  # raw error, verbatim
+    assert "quote the literal" in retry_prompt
+
+
+@pytest.mark.parametrize(
+    ("problem", "hint"),
+    [
+        ("operator does not exist: character varying = integer", "quote the literal"),
+        ("function sum(boolean) does not exist", "FILTER"),
+        ('column "x" must appear in the GROUP BY clause', "GROUP BY"),
+        ("relation does not exist", None),
+        (None, None),
+    ],
+)
+def test_error_hint(problem, hint):
+    got = prompts.error_hint(problem)
+    assert (got is None) if hint is None else (hint in got)
+
+
+def test_writer_prompt_mentions_text_codes():
+    assert "quoted literal" in prompts.SQL_WRITER_SYSTEM

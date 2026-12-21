@@ -3,6 +3,11 @@
 #   docker compose up -d        # start Postgres (first start runs db/init/*)
 #   docker compose down         # stop, keep data
 #   docker compose down -v      # stop AND wipe the data volume (re-runs init next start)
+#   docker compose exec postgres psql -U postgres   # shell into the database
+#
+# No fixed container name: compose names containers and volumes after the project
+# (the folder name, or -p NAME), so two stacks can run side by side, e.g. a test copy:
+#   docker compose -p askdb-test up -d    (with a different POSTGRES_PORT)
 #
 # Credentials come from .env (copy .env.example). Init scripts in db/init/ run
 # ONLY on the very first start, when the data volume is empty.
@@ -10,7 +15,6 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: askdb-postgres
     restart: unless-stopped
     environment:
       # Superuser of the container. Used only by the init script below.
