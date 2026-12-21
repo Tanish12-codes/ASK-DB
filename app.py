@@ -13,14 +13,12 @@ Streamlit re-runs this whole script on every interaction, so the conversation
 lives in ``st.session_state.messages``. A run paused for approval is kept by
 the agent itself (in its checkpointer); a message only remembers its run id.
 
-The agent may return optional extras (interpretation, follow-ups, a
-clarifying question, rephrasings, the result rows). They are read with
-``getattr`` so the UI works with and without them.
+Follow-ups send the last few turns to the agent as `history`, so questions
+like "now only for 2018" keep their context.
 """
 
 from __future__ import annotations
 
-import inspect
 import re
 import uuid
 from typing import Any
@@ -30,7 +28,6 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from askdb import agent, guard, tracing
-from askdb import mcp_server as db
 
 GITHUB_URL = "https://github.com/Tanish12-codes/ASK-DB"
 
@@ -76,29 +73,13 @@ def _history() -> list[dict[str, str]]:
 
 
 def _ask_agent(question: str) -> agent.Answer:
-    # Pass conversation context only if this agent version accepts it.
-    if "history" in inspect.signature(agent.ask).parameters:
-        return agent.ask(question, history=_history())
-    return agent.ask(question)
+    return agent.ask(question, history=_history())
 
 
 def _result_rows(answer: agent.Answer) -> dict[str, Any] | None:
-    """Result rows for the table view and CSV download.
-
-    Uses the agent's own result when it provides one. Otherwise the final
-    SQL is run again through the same guarded, read-only run_sql the agent
-    uses, so no unchecked query is ever executed.
-    """
-    result = getattr(answer, "result", None)
-    if result is not None:
-        return result
-    if not (answer.ok and answer.sql) or answer.pending_approval:
-        return None
-    try:
-        result = db.run_sql(answer.sql)
-    except Exception:
-        return None
-    return None if result.get("error") else result
+    """The rows the agent already fetched, for the table view and CSV."""
+    result = answer.result
+    return result if result and not result.get("error") else None
 
 
 def _assistant_message(question: str, answer: agent.Answer) -> dict[str, Any]:
@@ -128,8 +109,8 @@ def _log_feedback(msg_id: str) -> None:
     tracing.record(
         tracing.make_record(
             msg["answer"].run_id,
-            "answer",
-            detail={"event": "feedback", "rating": "up" if rating == 1 else "down", "question": msg["question"]},
+            "feedback",
+            detail={"rating": "up" if rating == 1 else "down", "question": msg["question"]},
         )
     )
 
@@ -143,7 +124,7 @@ def _interpretation(answer: agent.Answer) -> str | None:
     Prefers the agent's own interpretation; otherwise uses the first step of
     the planner's plan.
     """
-    own = getattr(answer, "interpretation", None)
+    own = answer.interpretation
     if own:
         return own
     plan = next((s.get("summary", "") for s in answer.steps if s.get("step") == "planner"), "")
@@ -211,7 +192,9 @@ def render_timeline(msg: dict[str, Any]) -> None:
             else:
                 events.append(("Safety check passed", "Read-only, one statement, size estimated first", "complete"))
         elif kind == "approval":
-            events.append(("You approved running it" if s.get("approved") else "You chose not to run it", "", "complete"))
+            events.append(
+                ("You approved running it" if s.get("approved") else "You chose not to run it", "", "complete")
+            )
         elif kind == "executor" and "row_count" in s:
             if s.get("error"):
                 events.append(("The database reported a problem", "", "error"))
@@ -300,7 +283,7 @@ def render_cannot_answer(answer: agent.Answer) -> None:
         st.markdown("Okay, I didn't run it. Try a narrower question, for example one year or one state.")
         return
     st.markdown(f"Sorry, I couldn't answer that: {reason}")
-    rephrasings = getattr(answer, "rephrasings", None) or []
+    rephrasings = answer.rephrasings
     if rephrasings:
         st.markdown("You could try:")
         for r in rephrasings[:3]:
@@ -317,7 +300,7 @@ def render_assistant(msg: dict[str, Any], is_latest: bool) -> None:
         return
     answer: agent.Answer = msg["answer"]
 
-    if clarification := getattr(answer, "clarification", None):
+    if clarification := answer.clarification:
         st.markdown(clarification)
         return
     if answer.pending_approval:
@@ -422,9 +405,7 @@ def main() -> None:
                 answer = _ask_agent(question)
                 messages.append(_assistant_message(question, answer))
             except Exception as exc:  # agent errors are handled inside; this is setup (DB/config)
-                messages.append(
-                    {"id": uuid.uuid4().hex, "role": "assistant", "question": question, "error": str(exc)}
-                )
+                messages.append({"id": uuid.uuid4().hex, "role": "assistant", "question": question, "error": str(exc)})
             status.update(label="Done", state="complete")
         st.rerun()
 
