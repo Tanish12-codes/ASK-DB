@@ -14,5 +14,5 @@ target-version = "py311"
 select = ["E", "F", "W", "I", "B", "UP", "RUF"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "evals/tests"]
 pythonpath = ["."]
