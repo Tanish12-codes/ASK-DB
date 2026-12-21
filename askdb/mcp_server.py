@@ -70,7 +70,14 @@ def _connect():
     settings = get_settings()
     if not settings.database_url:
         raise RuntimeError("DATABASE_URL is not set")
-    options = f"-c statement_timeout={settings.statement_timeout_ms} -c default_transaction_read_only=on"
+    # search_path makes unqualified table names in LLM-written SQL resolve to
+    # the configured schema. db_schema is validated in config (lower-case
+    # identifier), so it is safe to place in the options string.
+    options = (
+        f"-c statement_timeout={settings.statement_timeout_ms} "
+        f"-c default_transaction_read_only=on "
+        f"-c search_path={settings.db_schema}"
+    )
     conn = psycopg.connect(settings.database_url, connect_timeout=CONNECT_TIMEOUT_S, options=options)
     try:
         conn.read_only = True
@@ -131,11 +138,12 @@ def _error_result(message: str) -> QueryResult:
 
 @mcp.tool(annotations=_READ_ONLY)
 def list_tables() -> list[str]:
-    """Names of all tables visible to the read-only role (public schema)."""
+    """Names of all tables visible to the read-only role (configured schema, default public)."""
     _, rows = _fetch(
         "SELECT table_name FROM information_schema.tables "
-        "WHERE table_schema = 'public' AND table_type IN ('BASE TABLE', 'VIEW') "
-        "ORDER BY table_name"
+        "WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW') "
+        "ORDER BY table_name",
+        (get_settings().db_schema,),
     )
     return [r[0] for r in rows]
 
@@ -162,7 +170,7 @@ SELECT a.attname AS name,
 FROM pg_attribute a
 JOIN pg_class t ON t.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = t.relnamespace
-WHERE n.nspname = 'public' AND t.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
+WHERE n.nspname = %s AND t.relname = %s AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum
 """
 
@@ -170,7 +178,7 @@ ORDER BY a.attnum
 @mcp.tool(annotations=_READ_ONLY)
 def describe_table(table: str) -> list[dict[str, Any]]:
     """Columns of `table`: [{"name", "type", "nullable", "pk", "fk": "table.col" | None}]."""
-    names, rows = _fetch(_DESCRIBE_SQL, (table,))
+    names, rows = _fetch(_DESCRIBE_SQL, (get_settings().db_schema, table))
     if not rows:
         raise ValueError(f"unknown table {table!r}; call list_tables to see what exists")
     return [dict(zip(names, r, strict=True)) for r in rows]
@@ -186,11 +194,12 @@ def sample_rows(table: str, n: int = 5) -> QueryResult:
     """First `n` rows (n <= 20) of `table`, for grounding the LLM in real values."""
     if table not in list_tables():
         # Checking against the real table list (not just quoting) means the
-        # name can never be anything but an existing public table.
+        # name can never be anything but an existing table in the schema.
         return _error_result(f"unknown table {table!r}; call list_tables to see what exists")
     n = max(1, min(int(n), MAX_SAMPLE_ROWS))
     # Goes through run_sql, so the guard and limits apply here too.
-    return run_sql(f"SELECT * FROM public.{_quote_ident(table)} LIMIT {n}")
+    schema = _quote_ident(get_settings().db_schema)
+    return run_sql(f"SELECT * FROM {schema}.{_quote_ident(table)} LIMIT {n}")
 
 
 @mcp.tool(annotations=_READ_ONLY)

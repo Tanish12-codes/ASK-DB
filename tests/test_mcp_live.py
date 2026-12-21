@@ -72,3 +72,9 @@ def test_explain_sees_past_the_guards_limit():
 
 def test_explain_reports_db_errors():
     assert srv.explain("SELECT * FROM no_such_table")["error"].startswith("UndefinedTable")
+
+
+def test_search_path_is_the_configured_schema():
+    with srv._connect() as conn, conn.cursor() as cur:
+        cur.execute("SHOW search_path")
+        assert cur.fetchone()[0] == "public"
