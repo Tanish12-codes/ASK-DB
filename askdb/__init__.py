@@ -2,4 +2,4 @@
 
 from askdb.agent import Answer, ask
 
-__all__ = ["ask", "Answer"]
+__all__ = ["Answer", "ask"]

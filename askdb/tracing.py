@@ -10,19 +10,19 @@ Step = Literal["planner", "sql_writer", "executor", "verifier", "answer", "tool"
 class TraceRecord(TypedDict):
     """One line in traces/<run_id>.jsonl."""
 
-    run_id: str               # uuid4 per ask() call
-    ts: str                   # ISO-8601 UTC timestamp
+    run_id: str  # uuid4 per ask() call
+    ts: str  # ISO-8601 UTC timestamp
     step: Step
-    attempt: int              # 0-based retry counter
-    provider: str | None      # LLM provider, None for non-LLM steps
+    attempt: int  # 0-based retry counter
+    provider: str | None  # LLM provider, None for non-LLM steps
     model: str | None
     input_tokens: int
     output_tokens: int
-    cost_inr: float           # ₹ cost of this step
+    cost_inr: float  # ₹ cost of this step
     latency_ms: float
     ok: bool
     error: str | None
-    detail: dict              # step-specific payload (sql, tool name/args, row count...)
+    detail: dict  # step-specific payload (sql, tool name/args, row count...)
 
 
 def record(rec: TraceRecord) -> None:
