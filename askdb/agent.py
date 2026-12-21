@@ -646,7 +646,14 @@ def build_graph(checkpointer=None):
     g.add_edge("answer", END)
     # In-memory checkpoints are enough for one process (the Streamlit app);
     # a paused run lives until the process restarts.
-    return g.compile(checkpointer=checkpointer or InMemorySaver())
+    if checkpointer is None:
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+        # Tool-call turns (ToolCall objects) live in the checkpointed state;
+        # allow exactly that type rather than any module.
+        serde = JsonPlusSerializer(allowed_msgpack_modules=[("askdb.llm", "ToolCall")])
+        checkpointer = InMemorySaver(serde=serde)
+    return g.compile(checkpointer=checkpointer)
 
 
 _graph = None
