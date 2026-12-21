@@ -1,2 +1,39 @@
-# Postgres 16 with a read-only application role.
-services: {}
+# AskDB local database stack.
+#
+#   docker compose up -d        # start Postgres (first start runs db/init/*)
+#   docker compose down         # stop, keep data
+#   docker compose down -v      # stop AND wipe the data volume (re-runs init next start)
+#
+# Credentials come from .env (copy .env.example). Init scripts in db/init/ run
+# ONLY on the very first start, when the data volume is empty.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: askdb-postgres
+    restart: unless-stopped
+    environment:
+      # Superuser of the container. Used only by the init script below.
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      # Read by db/init/01_roles_and_dbs.sh to create the app roles.
+      ASKDB_ADMIN_USER: ${ASKDB_ADMIN_USER:-askdb_admin}
+      ASKDB_ADMIN_PASSWORD: ${ASKDB_ADMIN_PASSWORD:?set ASKDB_ADMIN_PASSWORD in .env}
+      ASKDB_RO_USER: ${ASKDB_RO_USER:-askdb_ro}
+      ASKDB_RO_PASSWORD: ${ASKDB_RO_PASSWORD:?set ASKDB_RO_PASSWORD in .env}
+      ASKDB_RO_STATEMENT_TIMEOUT: ${ASKDB_RO_STATEMENT_TIMEOUT:-15s}
+    ports:
+      # Bound to localhost only: the DB is never exposed on your LAN.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - askdb_pgdata:/var/lib/postgresql/data       # persistent data
+      - ./db/init:/docker-entrypoint-initdb.d:ro    # first-start init scripts
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  askdb_pgdata:
