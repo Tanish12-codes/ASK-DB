@@ -323,7 +323,7 @@ def render_assistant(msg: dict[str, Any], is_latest: bool) -> None:
 
     if answer.ok and (tables := _tables_used(answer)):
         with st.container(horizontal=True, gap="small"):
-            st.caption("Tables used")
+            st.caption("Tables used", width="content")
             for t in tables:
                 st.badge(t, icon=":material/table:", color="gray")
 
