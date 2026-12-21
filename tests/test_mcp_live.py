@@ -58,3 +58,17 @@ def test_connection_is_read_only_even_without_the_guard():
     with srv._connect() as conn, conn.cursor() as cur:
         cur.execute("SHOW statement_timeout")
         assert cur.fetchone()[0] == "2s"
+
+
+def test_explain_sees_past_the_guards_limit():
+    small = srv.explain("SELECT * FROM orders WHERE order_id = 'x'")
+    huge = srv.explain("SELECT count(*) FROM orders a, orders b")
+    assert small["error"] is None and huge["error"] is None
+    # The cross join is estimated at rows(orders)^2 even though the query
+    # returns one row under the guard's LIMIT.
+    assert huge["rows"] > 1000 * max(small["rows"], 1)
+    assert huge["total_cost"] > small["total_cost"]
+
+
+def test_explain_reports_db_errors():
+    assert srv.explain("SELECT * FROM no_such_table")["error"].startswith("UndefinedTable")
