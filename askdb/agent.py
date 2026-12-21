@@ -58,6 +58,12 @@ class AgentState(TypedDict, total=False):
     insight: str
     chart: dict | None
     steps: list[dict[str, Any]]  # human-readable step log for the UI
+    # Conversation context and extras for the chat UI.
+    history: list[dict[str, str]]  # earlier turns: {"question", "sql", "insight"}, capped
+    interpretation: str  # planner's one-line plain-English reading of the question
+    clarification: str | None  # planner's clarifying question; nothing runs
+    rephrasings: list[str]  # questions to try when this one can't be answered
+    follow_ups: list[str]  # suggested next questions from the answer step
 
 
 @dataclass
@@ -72,6 +78,11 @@ class Answer:
     # Set while the run is paused for approval: {"sql", "rows", "total_cost", "reasons"}.
     # Resume with resume(run_id, approved=True/False).
     pending_approval: dict | None = None
+    result: dict | None = None  # the QueryResult behind the answer (already fetched), when ok
+    interpretation: str = ""  # one line: how the question was read
+    follow_ups: list[str] = field(default_factory=list)  # 0-3 suggested next questions
+    clarification: str | None = None  # set when the agent needs the user to clarify (ok=False)
+    rephrasings: list[str] = field(default_factory=list)  # set when the question can't be answered
 
 
 # Tool rounds per LLM step. Enough to describe a few tables and peek at values;
@@ -80,6 +91,11 @@ PLANNER_TOOL_ROUNDS = 6
 SQL_WRITER_TOOL_ROUNDS = 2
 MAX_TOOL_RESULT_CHARS = 8_000
 ANSWER_RESULT_ROWS = 50  # rows shown to the answer step
+# Conversation context: only the last few turns, and only short text from them.
+MAX_HISTORY_TURNS = 4
+MAX_HISTORY_SQL_CHARS = 1500
+MAX_HISTORY_INSIGHT_CHARS = 400
+MAX_FOLLOW_UPS = 3
 # Joins estimated to multiply rows more than this are flagged as suspicious.
 # Generous on purpose: estimates are rough, and a legitimate many-to-many join
 # can be accepted by the writer returning the same query.
@@ -239,20 +255,71 @@ def planner(state: AgentState) -> AgentState:
         _trace(state, "planner", ok=False, error=err)
         return {"error": err, "verdict": "give_up", "steps": _step(state, {"step": "planner", "error": err})}
 
-    messages = [{"role": "user", "content": prompts.planner_user(state["question"], tables)}]
+    user = prompts.planner_user(state["question"], tables, state.get("history"))
+    messages = [{"role": "user", "content": user}]
     try:
         resp, messages = _chat_with_tools(state, "planner", prompts.PLANNER_SYSTEM, messages, PLANNER_TOOL_ROUNDS)
     except LLMError as exc:
         _trace(state, "planner", ok=False, error=str(exc))
         return {"error": str(exc), "verdict": "give_up", "steps": _step(state, {"step": "planner", "error": str(exc)})}
 
-    text = resp.text.strip()
-    plan, _, notes = text.partition("SCHEMA NOTES:")
+    parsed = parse_plan(resp.text)
+    entry = {"step": "planner", "summary": resp.text.strip()}
+    if parsed["clarify"]:
+        # Ambiguous question: stop before any SQL is written or run.
+        return {
+            "clarification": parsed["clarify"],
+            "verdict": "give_up",
+            "error": None,
+            "messages": messages,
+            "steps": _step(state, {**entry, "outcome": "clarify"}),
+        }
+    if parsed["cannot"]:
+        return {
+            "error": parsed["cannot"],
+            "rephrasings": parsed["try"],
+            "verdict": "give_up",
+            "messages": messages,
+            "steps": _step(state, {**entry, "outcome": "cannot_answer"}),
+        }
     return {
-        "plan": plan.replace("PLAN:", "", 1).strip() or text,
-        "schema_notes": notes.strip(),
+        "plan": parsed["plan"],
+        "schema_notes": parsed["notes"],
+        "interpretation": parsed["interpretation"],
         "messages": messages,
-        "steps": _step(state, {"step": "planner", "summary": text}),
+        "steps": _step(state, entry),
+    }
+
+
+_SECTION = re.compile(r"^\s*(INTERPRETATION|PLAN|SCHEMA NOTES|CLARIFY|CANNOT ANSWER|TRY)\s*:\s*", re.MULTILINE)
+
+
+def parse_plan(text: str) -> dict[str, Any]:
+    """Split the planner's reply into its labelled sections.
+
+    Returns {"interpretation", "plan", "notes", "clarify", "cannot", "try"}.
+    Labels are matched at line starts, case-sensitively, so the words
+    "plan" or "try" inside a sentence don't split it. A reply with no labels
+    is treated as the whole plan.
+    """
+    text = (text or "").strip()
+    sections: dict[str, str] = {}
+    matches = list(_SECTION.finditer(text))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        sections[m.group(1)] = text[m.end() : end].strip()
+    tries = [
+        re.sub(r"^\s*[-*\d.)]+\s*", "", line).strip() for line in sections.get("TRY", "").splitlines() if line.strip()
+    ]
+    return {
+        "interpretation": sections.get("INTERPRETATION", "").splitlines()[0].strip()
+        if sections.get("INTERPRETATION")
+        else "",
+        "plan": sections.get("PLAN") or ("" if matches else text),
+        "notes": sections.get("SCHEMA NOTES", ""),
+        "clarify": sections.get("CLARIFY", "").strip() or None,
+        "cannot": sections.get("CANNOT ANSWER", "").strip() or None,
+        "try": [t for t in tries if t][:MAX_FOLLOW_UPS],
     }
 
 
@@ -269,7 +336,8 @@ def sql_writer(state: AgentState) -> AgentState:
     plan = state.get("plan", "")
     if state.get("schema_notes"):
         plan = f"{plan}\n\nSCHEMA NOTES:\n{state['schema_notes']}"
-    messages = [{"role": "user", "content": prompts.sql_writer_user(state["question"], plan, _feedback(state))}]
+    user = prompts.sql_writer_user(state["question"], plan, _feedback(state), state.get("history"))
+    messages = [{"role": "user", "content": user}]
     try:
         resp, messages = _chat_with_tools(
             state, "sql_writer", prompts.SQL_WRITER_SYSTEM, messages, SQL_WRITER_TOOL_ROUNDS
@@ -451,8 +519,12 @@ def answer(state: AgentState) -> AgentState:
     question = state["question"]
     result = state.get("result") or {}
 
-    if state.get("approved") is False and not result:
+    if state.get("clarification"):
+        insight = state["clarification"]
+    elif state.get("approved") is False and not result:
         insight = "I didn't run the query because it wasn't approved. Ask a narrower question to get a cheaper query."
+    elif any(s.get("outcome") == "cannot_answer" for s in state.get("steps", [])):
+        insight = f"I can't answer that from this data: {state.get('error')}"
     elif state.get("verdict") != "ok":
         tries = state.get("attempt", 0) + 1
         insight = (
@@ -460,20 +532,49 @@ def answer(state: AgentState) -> AgentState:
             f"The last problem was: {state.get('error') or 'unknown error'}"
         )
     else:
-        insight = _insight(state, question, result)
+        insight, follow_ups = _insight(state, question, result)
         chart = None
         if result.get("rows"):
             try:
                 chart = db.make_chart(result["columns"], result["rows"], kind="auto", title=question[:80])
             except Exception as exc:  # a failed chart must not lose the answer
                 _trace(state, "answer", ok=False, error=f"chart failed: {exc}")
-        return {"insight": insight, "chart": chart, "steps": _step(state, {"step": "answer", "summary": insight})}
+        return {
+            "insight": insight,
+            "chart": chart,
+            "follow_ups": follow_ups,
+            "steps": _step(state, {"step": "answer", "summary": insight}),
+        }
 
     _trace(state, "answer", ok=False, error=state.get("error"))
     return {"insight": insight, "chart": None, "steps": _step(state, {"step": "answer", "summary": insight})}
 
 
-def _insight(state: AgentState, question: str, result: dict[str, Any]) -> str:
+def parse_answer(text: str) -> tuple[str, list[str]]:
+    """The answer step's JSON reply as (insight, follow_ups).
+
+    Fails soft: anything that isn't the expected JSON becomes the insight as
+    plain text, with no follow-ups, so a model that ignores the format still
+    gives the user an answer.
+    """
+    raw = (text or "").strip()
+    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return raw, []
+    if not isinstance(data, dict) or not isinstance(data.get("insight"), str) or not data["insight"].strip():
+        return raw, []
+    follow_ups = data.get("follow_ups")
+    clean = []
+    if isinstance(follow_ups, list):
+        for f in follow_ups:
+            if isinstance(f, str) and f.strip() and len(f) <= 160 and f.strip() not in clean:
+                clean.append(f.strip())
+    return data["insight"].strip(), clean[:MAX_FOLLOW_UPS]
+
+
+def _insight(state: AgentState, question: str, result: dict[str, Any]) -> tuple[str, list[str]]:
     caveat_parts = []
     if result.get("truncated"):
         caveat_parts.append(f"only the first {result['row_count']} rows were returned")
@@ -491,9 +592,9 @@ def _insight(state: AgentState, question: str, result: dict[str, Any]) -> str:
     except LLMError as exc:
         _trace(state, "answer", ok=False, error=str(exc))
         # The data is still good; fall back to a plain statement about it.
-        return f"The query returned {result.get('row_count', 0)} row(s); see the chart and SQL for details."
+        return f"The query returned {result.get('row_count', 0)} row(s); see the chart and SQL for details.", []
     _trace_llm(state, "answer", resp)
-    return resp.text.strip()
+    return parse_answer(resp.text)
 
 
 # --- routing ----------------------------------------------------------------
@@ -600,6 +701,7 @@ def _run(run_id: str, payload: Any, approve: bool | None) -> Answer:
         graph.invoke(Command(resume=approve), config)
 
     final = graph.get_state(config).values
+    ok = final.get("verdict") == "ok" and final.get("approved") is not False
     return Answer(
         insight=final.get("insight", ""),
         chart=final.get("chart"),
@@ -607,13 +709,46 @@ def _run(run_id: str, payload: Any, approve: bool | None) -> Answer:
         steps=final.get("steps", []),
         cost=_cost(run_id),
         run_id=run_id,
-        ok=final.get("verdict") == "ok" and final.get("approved") is not False,
+        ok=ok,
+        # The rows the executor already fetched; never a second query.
+        result=final.get("result") if ok else None,
+        interpretation=final.get("interpretation", ""),
+        follow_ups=list(final.get("follow_ups") or []) if ok else [],
+        clarification=final.get("clarification"),
+        rephrasings=list(final.get("rephrasings") or []),
     )
 
 
-def ask(question: str, *, approve: bool | None = None) -> Answer:
+def _clip_history(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Keep the last few turns, and only short question / sql / insight text.
+
+    Anything else a caller passes (result rows, charts) is dropped, so data
+    never reaches the prompt this way. History only informs the prompts:
+    every SQL the agent writes still goes through the guard, EXPLAIN and
+    approval exactly as for a first question.
+    """
+    clipped = []
+    for turn in (history or [])[-MAX_HISTORY_TURNS:]:
+        if not isinstance(turn, dict) or not str(turn.get("question", "")).strip():
+            continue
+        clipped.append(
+            {
+                "question": str(turn.get("question", ""))[:500],
+                "sql": str(turn.get("sql") or "")[:MAX_HISTORY_SQL_CHARS],
+                "insight": str(turn.get("insight") or "")[:MAX_HISTORY_INSIGHT_CHARS],
+            }
+        )
+    return clipped
+
+
+def ask(question: str, *, approve: bool | None = None, history: list[dict[str, Any]] | None = None) -> Answer:
     """Answer `question` end-to-end. `approve` pre-answers the HITL prompt
-    (None = surface it to the caller; the UI resumes the graph)."""
+    (None = surface it to the caller; the UI resumes the graph).
+
+    `history`: earlier turns of the conversation, as dicts with "question",
+    "sql" and "insight", so follow-ups like "now only for 2018" work. Only
+    the last few turns and those three fields are used.
+    """
     run_id = uuid.uuid4().hex
     initial: AgentState = {
         "run_id": run_id,
@@ -624,6 +759,7 @@ def ask(question: str, *, approve: bool | None = None) -> Answer:
         "verdict": None,
         "steps": [],
         "messages": [],
+        "history": _clip_history(history),
     }
     return _run(run_id, initial, approve)
 

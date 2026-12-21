@@ -434,3 +434,78 @@ def test_kept_many_to_many_join_is_accepted_with_caveat(monkeypatch, fake_db):
 def test_fanout_threshold():
     assert agent.suspicion(ok_result(), join_fanout=agent.MAX_JOIN_FANOUT) is None
     assert "multiply rows" in agent.suspicion(ok_result(), join_fanout=agent.MAX_JOIN_FANOUT + 1)
+
+
+# --- chat UI fields ---------------------------------------------------------
+
+
+def test_result_interpretation_and_follow_ups(monkeypatch, fake_db):
+    use_llm(
+        monkeypatch,
+        planner=[LLMResponse(text="INTERPRETATION: Customers per state\nPLAN: 1. count\nSCHEMA NOTES: customers")],
+        answer=['{"insight": "SP leads with 40.", "follow_ups": ["And by city?", "And by city?", "Over time?"]}'],
+    )
+    ans = agent.ask("Customers by state?")
+    assert ans.ok and ans.insight == "SP leads with 40."
+    assert ans.interpretation == "Customers per state"
+    assert ans.follow_ups == ["And by city?", "Over time?"]
+    assert ans.result == ok_result()
+    assert fake_db.run_calls == [SQL_A]  # result reused, no second query
+
+
+@pytest.mark.parametrize("reply", ["Plain text answer.", '{"follow_ups": ["x"]}', "[1, 2]", '{"insight": ""}'])
+def test_answer_parse_fails_soft(reply):
+    assert agent.parse_answer(reply) == (reply, [])
+
+
+def test_answer_parse_strips_code_fence():
+    assert agent.parse_answer('```json\n{"insight": "Hi", "follow_ups": ["a?"]}\n```') == ("Hi", ["a?"])
+
+
+def test_clarify_runs_no_sql(monkeypatch, fake_db):
+    fake_llm = use_llm(monkeypatch, planner=[LLMResponse(text="CLARIFY: Best by revenue or by orders?")])
+    ans = agent.ask("Best products?")
+    assert ans.ok is False
+    assert ans.clarification == "Best by revenue or by orders?"
+    assert ans.insight == "Best by revenue or by orders?"
+    assert ans.sql == "" and ans.result is None and ans.follow_ups == []
+    assert fake_db.run_calls == [] and fake_db.explain_calls == []
+    assert not fake_llm.calls_for(prompts.SQL_WRITER_SYSTEM)
+
+
+def test_cannot_answer_runs_no_sql(monkeypatch, fake_db):
+    use_llm(
+        monkeypatch,
+        planner=[
+            LLMResponse(text="CANNOT ANSWER: There is no weather data.\nTRY:\n- Orders per month?\n- Orders by state?")
+        ],
+    )
+    ans = agent.ask("Does rain affect sales?")
+    assert ans.ok is False and ans.clarification is None
+    assert ans.rephrasings == ["Orders per month?", "Orders by state?"]
+    assert "no weather data" in ans.insight
+    assert fake_db.run_calls == [] and fake_db.explain_calls == []
+
+
+def test_history_is_capped_and_never_carries_rows(monkeypatch, fake_db):
+    fake_llm = use_llm(monkeypatch)
+    history = [
+        {"question": f"q{i}", "sql": "SELECT 1", "insight": f"a{i}", "rows": [["SECRET_ROW"]]} for i in range(10)
+    ]
+    agent.ask("now only for 2018", history=history)
+    planner_prompt = fake_llm.calls_for(prompts.PLANNER_SYSTEM)[0]["messages"][0]["content"]
+    writer_prompt = fake_llm.calls_for(prompts.SQL_WRITER_SYSTEM)[0]["messages"][0]["content"]
+    for text in (planner_prompt, writer_prompt):
+        assert "q9" in text and "q6" in text and "q5" not in text
+        assert "SECRET_ROW" not in text
+
+
+def test_history_does_not_bypass_approval(monkeypatch, fake_db):
+    fake_db.explains = deque([BIG])
+    use_llm(monkeypatch)
+    ans = agent.ask("and for all years?", history=[{"question": "q", "sql": SQL_A, "insight": "ok"}])
+    assert ans.pending_approval is not None and fake_db.run_calls == []
+
+
+def test_feedback_is_a_trace_step():
+    assert "feedback" in tracing.Step.__args__
