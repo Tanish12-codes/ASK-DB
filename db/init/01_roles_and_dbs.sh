@@ -32,6 +32,8 @@ CREATE DATABASE bird  OWNER :"admin";
 
 -- Nobody but owners connects by default; then let ro connect explicitly.
 REVOKE ALL ON DATABASE olist, bird FROM PUBLIC;
+-- The built-in postgres db accepts any login by default; close it too.
+REVOKE CONNECT, TEMPORARY ON DATABASE postgres FROM PUBLIC;
 GRANT CONNECT ON DATABASE olist, bird TO :"ro";
 SQL
 
