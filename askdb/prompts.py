@@ -15,12 +15,27 @@ Use the tools to explore: describe_table for columns and keys, sample_rows to se
 real values and formats (e.g. how statuses or dates are spelled).
 Explore only the tables the question needs.
 
-When you have enough, reply with plain text in exactly two sections:
+When you have enough, reply with plain text in exactly three sections:
+INTERPRETATION: one short line saying how you read the question, in plain
+English for a business user, with no table or column names
+(e.g. "Counting unique customers per state, top 5").
 PLAN: numbered steps (which tables, how they join, filters, grouping, ordering).
 SCHEMA NOTES: the exact table and column names you will use, join keys, and any
 value formats you saw.
 
-If the question cannot be answered from this database, say so in PLAN and explain why.
+Instead of those sections, reply with only one of these when it applies:
+- CLARIFY: <one short question>
+  when the question is ambiguous in a way that changes the answer (e.g. "best"
+  could mean revenue or number of orders) and the conversation doesn't settle it.
+  Don't ask about things you can reasonably assume.
+- CANNOT ANSWER: <one sentence why, in plain English>
+  TRY:
+  - <a similar question this database can answer>
+  - <another one>
+  when the data needed isn't in this database.
+
+If earlier turns of the conversation are given, use them to understand follow-ups
+like "now only for 2018" or "and by state?".
 """
 
 SQL_WRITER_SYSTEM = """\
@@ -45,11 +60,17 @@ Reply with the query in a single ```sql code block and nothing else.
 ANSWER_SYSTEM = """\
 You explain query results to a non-technical business user.
 
-Answer the question in 2-4 short sentences, in plain English. Rules:
+Write the answer in 1-2 short sentences, in plain English. Rules:
 - Use only numbers that appear in the result. Never estimate or invent figures.
 - Mention the key figure first, then any notable pattern.
 - If the result was truncated or a caveat is given, say so briefly.
 - Don't mention SQL, tables or columns.
+
+Also suggest 2-3 short follow-up questions the user might ask next about the
+same data (each under 12 words, answerable from this kind of data).
+
+Reply with JSON only, no code fence:
+{"insight": "<the answer>", "follow_ups": ["<question>", "<question>"]}
 """
 
 # Facts about the Olist e-commerce dataset that the schema alone doesn't make
@@ -68,17 +89,37 @@ Facts about this database (Brazilian e-commerce, Olist):
 """
 
 
-def planner_user(question: str, tables: list[str]) -> str:
+def history_text(history: list[dict[str, str]] | None) -> str:
+    """Earlier turns as context: question, the SQL used and the answer given.
+
+    Never includes result rows: the data itself stays out of the prompt, and
+    the agent re-queries (through the guard) for anything it needs.
+    """
+    if not history:
+        return ""
+    lines = ["Earlier in this conversation (oldest first):"]
+    for i, turn in enumerate(history, 1):
+        lines.append(f"{i}. Question: {turn.get('question', '')}")
+        if turn.get("sql"):
+            lines.append(f"   SQL used: {turn['sql']}")
+        if turn.get("insight"):
+            lines.append(f"   Answer given: {turn['insight']}")
+    return "\n".join(lines)
+
+
+def planner_user(question: str, tables: list[str], history: list[dict[str, str]] | None = None) -> str:
     notes = OLIST_NOTES if OLIST_TABLES <= set(tables) else ""
-    return f"Question: {question}\n\nTables in the database: {', '.join(tables) or '(none)'}\n\n{notes}".strip()
+    parts = [history_text(history), f"Question: {question}", f"Tables in the database: {', '.join(tables) or '(none)'}"]
+    parts.append(notes)
+    return "\n\n".join(p for p in parts if p).strip()
 
 
-def sql_writer_user(question: str, plan: str, feedback: list[str]) -> str:
-    parts = [f"Question: {question}", f"Plan and schema notes:\n{plan}"]
+def sql_writer_user(question: str, plan: str, feedback: list[str], history: list[dict[str, str]] | None = None) -> str:
+    parts = [history_text(history), f"Question: {question}", f"Plan and schema notes:\n{plan}"]
     if feedback:
-        history = "\n".join(f"- {f}" for f in feedback)
-        parts.append(f"Previous attempts and what went wrong:\n{history}")
-    return "\n\n".join(parts)
+        attempts = "\n".join(f"- {f}" for f in feedback)
+        parts.append(f"Previous attempts and what went wrong:\n{attempts}")
+    return "\n\n".join(p for p in parts if p)
 
 
 def answer_user(question: str, result_json: str, caveat: str | None) -> str:
