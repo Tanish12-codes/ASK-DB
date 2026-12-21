@@ -325,11 +325,14 @@ def parse_plan(text: str) -> dict[str, Any]:
 
 def _feedback(state: AgentState) -> list[str]:
     """What went wrong in earlier attempts, oldest first, from the step log."""
-    return [
-        f"Attempt {s['attempt'] + 1}: {s['sql']} -> {s['problem']}"
-        for s in state.get("steps", [])
-        if s.get("step") == "verifier" and s.get("verdict") == "retry"
-    ]
+    out = []
+    for s in state.get("steps", []):
+        if s.get("step") == "verifier" and s.get("verdict") == "retry":
+            line = f"Attempt {s['attempt'] + 1}: {s['sql']} -> {s['problem']}"
+            if hint := prompts.error_hint(s.get("problem")):
+                line += f"\n  Fix: {hint}"
+            out.append(line)
+    return out
 
 
 def sql_writer(state: AgentState) -> AgentState:
