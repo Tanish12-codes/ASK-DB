@@ -23,7 +23,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # What the container needs (see Dockerfile). Everything else stays out of the Space.
-INCLUDE = ("Dockerfile", ".dockerignore", "requirements.txt", "pyproject.toml", "app.py", "LICENSE", "askdb/")
+INCLUDE = (
+    "Dockerfile",
+    ".dockerignore",
+    "requirements.txt",
+    "pyproject.toml",
+    "app.py",
+    "LICENSE",
+    "askdb/",
+    ".streamlit/config.toml",  # theme; must not set server.port
+)
 CARD = "deploy/hf-space/README.md"
 
 

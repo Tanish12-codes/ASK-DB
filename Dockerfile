@@ -23,6 +23,8 @@ RUN pip install -r requirements.txt
 
 COPY --chown=app:app askdb/ askdb/
 COPY --chown=app:app app.py pyproject.toml ./
+# Theme only; it must never set server.port (Spaces route only to 8501).
+COPY --chown=app:app .streamlit/config.toml .streamlit/config.toml
 
 USER app
 EXPOSE 8501
