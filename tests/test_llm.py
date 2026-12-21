@@ -269,7 +269,8 @@ def test_chat_wraps_sdk_errors(monkeypatch):
     monkeypatch.setattr(
         llm, "_PROVIDERS", {**llm._PROVIDERS, "openai": (llm.to_openai_request, boom, llm._PROVIDERS["openai"][2])}
     )
-    with pytest.raises(LLMError, match="openai call failed: TimeoutError") as info:
+    monkeypatch.setattr(llm, "_sleep", lambda s: None)
+    with pytest.raises(LLMError, match=r"openai call failed \(after 4 attempts\): TimeoutError") as info:
         llm.chat([{"role": "user", "content": "q"}])
     assert isinstance(info.value.__cause__, TimeoutError)
 
@@ -362,3 +363,97 @@ def test_other_providers_ignore_provider_parts():
     ]
     for build in (llm.to_openai_request, llm.to_claude_request):
         assert "b'sig'" not in repr(build(msgs, [], "s", 0.0, "m"))
+
+
+# --- transient-error retries --------------------------------------------------
+
+
+def _gemini_error(code):
+    from google.genai import errors
+
+    cls = errors.ServerError if code >= 500 else errors.ClientError
+    return cls(code, {"error": {"code": code, "message": "x", "status": "UNAVAILABLE"}})
+
+
+def _sdk_error(status):
+    exc = type("APIStatusError", (Exception,), {})("x")
+    exc.status_code = status
+    return exc
+
+
+class Flaky:
+    """A fake provider call that fails with the given errors, then succeeds."""
+
+    def __init__(self, failures):
+        self.failures = list(failures)
+        self.calls = 0
+
+    def __call__(self, request):
+        self.calls += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return _openai_resp(content="ok")
+
+
+@pytest.fixture
+def flaky(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(llm, "_settings", lambda: FakeSettings("openai", None))
+    monkeypatch.setattr(llm, "_sleep", sleeps.append)
+
+    def install(failures):
+        fake = Flaky(failures)
+        monkeypatch.setattr(
+            llm, "_PROVIDERS", {**llm._PROVIDERS, "openai": (llm.to_openai_request, fake, llm._PROVIDERS["openai"][2])}
+        )
+        return fake
+
+    return install, sleeps
+
+
+def test_retries_twice_then_succeeds(flaky):
+    install, sleeps = flaky
+    fake = install([_gemini_error(503), _gemini_error(429)])
+    r = llm.chat([{"role": "user", "content": "q"}])
+    assert r.text == "ok" and r.retries == 2 and fake.calls == 3
+    assert len(sleeps) == 2 and 0.5 <= sleeps[0] <= 1.0 and 1.0 <= sleeps[1] <= 2.0  # exponential, jittered
+
+
+def test_gives_up_after_four_attempts(flaky):
+    install, sleeps = flaky
+    fake = install([_gemini_error(503)] * 10)
+    with pytest.raises(LLMError, match=r"after 4 attempts.*ServerError"):
+        llm.chat([{"role": "user", "content": "q"}])
+    assert fake.calls == 4 and len(sleeps) == 3
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
+def test_client_errors_are_not_retried(flaky, code):
+    install, sleeps = flaky
+    fake = install([_gemini_error(code)])
+    with pytest.raises(LLMError):
+        llm.chat([{"role": "user", "content": "q"}])
+    assert fake.calls == 1 and sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (_sdk_error(429), True),  # openai / anthropic style
+        (_sdk_error(529), True),  # anthropic overloaded
+        (_sdk_error(400), False),
+        (ConnectionResetError("reset"), True),
+        (TimeoutError("slow"), True),
+        (ValueError("bad"), False),
+        (LLMError("config"), False),
+    ],
+)
+def test_is_transient(exc, transient):
+    if isinstance(exc, NS):
+        exc = type("SDKError", (Exception,), {})()
+        exc.status_code = (transient and 429) or 400
+    assert llm.is_transient(exc) is transient
+
+
+def test_backoff_is_capped():
+    assert all(llm.backoff_s(n) <= llm.BACKOFF_CAP_S for n in range(10))

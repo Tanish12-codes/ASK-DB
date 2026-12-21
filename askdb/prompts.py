@@ -45,8 +45,16 @@ Write ONE read-only query (SELECT or WITH ... SELECT) that answers the question,
 following the plan and schema notes. Rules:
 - Use only tables and columns that appear in the schema notes or that you
   checked with the tools.
+- Answer shape: select exactly the columns the question asks for, in the order
+  it asks for them. Don't add "context" columns (names, counts, ids) that the
+  question didn't request; the answer text can give context separately.
+- For "which X" / "what is the X" questions, return only the column that
+  identifies X (plus a value only if the question also asks for it).
+- Add LIMIT only when the question asks for a number of results ("top 5",
+  "the highest", "which one"); for a single best/worst item use LIMIT 1.
+  Otherwise return all matching rows.
 - Give computed columns clear aliases; order results meaningfully.
-- Return at most a few hundred rows; aggregate rather than list everything.
+- Aggregate rather than list raw rows when the question asks for a summary.
 - Never write INSERT, UPDATE, DELETE, DDL, or more than one statement.
 - Match literal types to column types. Some text columns hold codes that look
   like numbers ('00', '2014-2015', zip codes with leading zeros). Compare a

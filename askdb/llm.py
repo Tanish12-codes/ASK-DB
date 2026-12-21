@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from functools import cache
@@ -78,6 +79,7 @@ class LLMResponse:
     model: str = ""
     provider: str = ""
     priced: bool = False  # False -> no prices configured, cost_inr is not meaningful
+    retries: int = 0  # transient failures retried before this reply succeeded
     # The provider's own reply parts, for providers that need them replayed
     # exactly (Gemini thought signatures on text and call parts). Callers put
     # this on the assistant message as "provider_parts"; only the matching
@@ -425,14 +427,51 @@ def _client(provider: str):
     if provider == "openai":
         import openai
 
-        return openai.OpenAI(api_key=key)
+        # chat() owns the retry policy, so the SDK must not retry too.
+        return openai.OpenAI(api_key=key, max_retries=0)
     if provider == "claude":
         import anthropic
 
-        return anthropic.Anthropic(api_key=key)
+        return anthropic.Anthropic(api_key=key, max_retries=0)
     from google import genai
 
     return genai.Client(api_key=key)
+
+
+# --- retries ----------------------------------------------------------------
+
+MAX_ATTEMPTS = 4  # 1 call + up to 3 retries
+BACKOFF_BASE_S = 1.0
+BACKOFF_CAP_S = 8.0
+# Rate limits, server errors and "overloaded" (Anthropic 529): worth retrying.
+# 4xx client errors (bad request, auth) are not; they fail the same way again.
+TRANSIENT_STATUS = frozenset({408, 429, 500, 502, 503, 504, 529})
+_sleep = time.sleep  # tests replace this
+
+
+def _status_of(exc: Exception) -> int | None:
+    """HTTP status from any of the three SDKs' errors, if it has one."""
+    for attr in ("status_code", "code", "status"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    return None
+
+
+def is_transient(exc: Exception) -> bool:
+    if isinstance(exc, LLMError):
+        return False
+    status = _status_of(exc)
+    if status is not None:
+        return status in TRANSIENT_STATUS
+    # No status: network trouble (connection reset, timeout) is transient.
+    name = type(exc).__name__
+    return any(word in name for word in ("Connection", "Timeout", "Timedout", "ConnectError"))
+
+
+def backoff_s(retry: int) -> float:
+    """Exponential backoff with jitter: about 1, 2, 4 s (capped), scaled by 0.5-1."""
+    return min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2**retry) * random.uniform(0.5, 1.0)
 
 
 def chat(
@@ -457,14 +496,23 @@ def chat(
 
     request = to_request(messages, tools, system, temperature, model)
     start = time.perf_counter()
-    try:
-        raw = call(request)
-    except LLMError:
-        raise
-    except Exception as exc:
-        # Wrap SDK errors in one type the agent can catch; keep the original
-        # as __cause__ for debugging.
-        raise LLMError(f"{provider} call failed: {type(exc).__name__}: {exc}") from exc
+    retries = 0
+    while True:
+        try:
+            raw = call(request)
+            break
+        except LLMError:
+            raise
+        except Exception as exc:
+            if is_transient(exc) and retries < MAX_ATTEMPTS - 1:
+                _sleep(backoff_s(retries))
+                retries += 1
+                continue
+            # Wrap SDK errors in one type the agent can catch; keep the original
+            # as __cause__ for debugging.
+            tried = f" (after {retries + 1} attempts)" if retries else ""
+            raise LLMError(f"{provider} call failed{tried}: {type(exc).__name__}: {exc}") from exc
+    # Includes backoff waits: this is the time the user actually waited.
     latency_ms = (time.perf_counter() - start) * 1000
 
     resp = from_response(raw, model)
@@ -473,4 +521,5 @@ def chat(
     resp.latency_ms = round(latency_ms, 1)
     resp.cost_inr = pricing.cost_inr(resp.input_tokens, resp.output_tokens)
     resp.priced = pricing.complete
+    resp.retries = retries
     return resp

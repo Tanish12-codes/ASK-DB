@@ -143,7 +143,7 @@ def _trace_llm(state: AgentState, step: str, resp: LLMResponse, **detail: Any) -
         output_tokens=resp.output_tokens,
         cost_inr=resp.cost_inr,
         latency_ms=resp.latency_ms,
-        detail={"priced": resp.priced, **detail},
+        detail={"priced": resp.priced, "llm_retries": getattr(resp, "retries", 0), **detail},
     )
 
 
