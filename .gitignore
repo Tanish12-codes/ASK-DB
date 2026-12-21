@@ -21,3 +21,17 @@ traces/
 Thumbs.db
 .vscode/
 .idea/
+
+# ---- Data, eval output, caches ----
+.env.*
+!.env.example
+# Raw datasets (Olist CSVs, BIRD dev dbs) are downloaded locally, never committed
+data/
+# Raw per-run eval output; summaries in evals/results/ are committed
+evals/results/raw/
+# Caches
+.cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.streamlit/secrets.toml
