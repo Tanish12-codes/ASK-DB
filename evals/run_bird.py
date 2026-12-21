@@ -146,6 +146,25 @@ def retries_used(answer: Answer) -> int | None:
     return max(len(writes) - 1, 0) if writes else None
 
 
+def answer_failure(answer: Answer) -> tuple[str, str] | None:
+    """(status, reason) when the agent produced no usable SQL, else None.
+
+    A failed run must never be scored as an empty prediction: that would hide
+    an LLM or setup problem inside an ordinary "wrong answer".
+      agent_error  ok=False: gave up, refused, asked to clarify, or the LLM call failed
+      no_sql       ok=True but no SQL to score
+    """
+    if answer.pending_approval:
+        return "agent_error", "paused for approval (the eval passes approve=True)"
+    if not answer.ok:
+        step_errors = [s["error"] for s in answer.steps if isinstance(s, dict) and s.get("error")]
+        reason = answer.clarification or (step_errors[-1] if step_errors else "") or answer.insight
+        return "agent_error", str(reason or "agent returned ok=False without a reason")
+    if not (answer.sql or "").strip():
+        return "no_sql", str(answer.insight or "agent returned no SQL")
+    return None
+
+
 def question_text(item: dict) -> str:
     hint = (item.get("evidence") or "").strip()
     return f"{item['question']}\nHint: {hint}" if hint else item["question"]
@@ -202,8 +221,14 @@ def evaluate(spec: RunSpec, items: list[dict], args, gold_cache: dict) -> list[d
             "latency_ms": round(latency_ms, 1),
             "retries": retries_used(answer),
         }
+        failure = answer_failure(answer)
+        if failure:
+            status, reason = failure
+            rows.append({**rec, "status": status, "error": reason.splitlines()[0][:500], "ex_set": False})
+            print(f"  [{spec.label} {spec.mode} r{spec.repeat}] {n}/{len(items)} q{key}: {status}", flush=True)
+            continue
         try:
-            pred = run_pred(answer.sql, db_id, args.bird_url, args.timeout_ms) if answer.sql else []
+            pred = run_pred(answer.sql, db_id, args.bird_url, args.timeout_ms)
             score = compare(pred, gold, ordered=has_top_level_order_by(item["SQL"]))
             rows.append({**rec, "status": "ok", **score})
         except Exception as exc:
@@ -229,7 +254,9 @@ def summarize_run(spec: RunSpec, rows: list[dict]) -> dict:
         "questions": n,
         "ex_set": sum(bool(r.get("ex_set")) for r in scored) / n if n else None,
         "ex_strict": sum(bool(r.get("ex_strict")) for r in scored) / n if n else None,
-        "agent_errors": sum(r["status"] == "agent_error" for r in scored),
+        # agent_errors: no usable SQL (LLM/setup failures, give-ups, no_sql).
+        # sql_errors: the agent's SQL failed to run. Both count as wrong in EX.
+        "agent_errors": sum(r["status"] in ("agent_error", "no_sql") for r in scored),
         "sql_errors": sum(r["status"] == "pred_error" for r in scored),
         "gold_errors": len(rows) - n,
         "cost_inr_per_query": mean("cost_inr"),
@@ -237,6 +264,18 @@ def summarize_run(spec: RunSpec, rows: list[dict]) -> dict:
         "latency_ms_p50": lat[len(lat) // 2] if lat else None,
         "retries_mean": mean("retries"),
     }
+
+
+def setup_warnings(summaries: list[dict], threshold: float = 0.5) -> list[str]:
+    """One line per run where most questions never produced SQL: usually an LLM or config fault."""
+    out = []
+    for s in summaries:
+        if s["questions"] and s["agent_errors"] / s["questions"] > threshold:
+            out.append(
+                f"WARNING: {s['run']} {s['mode']} r{s['repeat']}: {s['agent_errors']}/{s['questions']} questions "
+                "were agent errors. Check the LLM setup (key, model, provider) before reading the accuracy."
+            )
+    return out
 
 
 def fmt(x, pct=False, digits=2):
@@ -256,8 +295,9 @@ def markdown(summaries: list[dict], meta: dict) -> str:
         "EX (set) is BIRD's official metric; EX (strict) also checks duplicates and ORDER BY. "
         "± is the sample standard deviation over repeats.",
         "",
-        "| Model | Mode | EX (set) | EX (strict) | ₹ / query | Latency p50 (ms) | Retries / query | SQL errors |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Model | Mode | EX (set) | EX (strict) | ₹ / query | Latency p50 (ms) | Retries / query "
+        "| Agent errors | SQL errors |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for (run, mode), ss in groups.items():
 
@@ -271,7 +311,8 @@ def markdown(summaries: list[dict], meta: dict) -> str:
 
         lines.append(
             f"| {run} | {mode} | {agg('ex_set', True)} | {agg('ex_strict', True)} | "
-            f"{agg('cost_inr_per_query')} | {agg('latency_ms_p50')} | {agg('retries_mean')} | {agg('sql_errors')} |"
+            f"{agg('cost_inr_per_query')} | {agg('latency_ms_p50')} | {agg('retries_mean')} | "
+            f"{agg('agent_errors')} | {agg('sql_errors')} |"
         )
     if any(s["agent"] == "oracle" for s in summaries):
         lines += ["", "_oracle = gold SQL translated to Postgres: a harness check, not a model result._"]
@@ -334,6 +375,8 @@ def main() -> int:
     md = markdown(summaries, meta)
     (RESULTS / f"bird_{ts}.md").write_text(md, "utf-8")
     print("\n" + md + f"\nWrote evals/results/bird_{ts}.csv, .md and {raw_path}")
+    for line in setup_warnings(summaries):
+        print(line)
     return 0
 
 
