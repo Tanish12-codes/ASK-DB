@@ -22,7 +22,8 @@ from typing import Any, Literal, TypedDict
 
 log = logging.getLogger(__name__)
 
-Step = Literal["planner", "sql_writer", "executor", "verifier", "answer", "tool", "approval"]
+# "feedback" records a user's thumbs up/down on an answer (from the UI).
+Step = Literal["planner", "sql_writer", "executor", "verifier", "answer", "tool", "approval", "feedback"]
 
 # run_id becomes a file name, so it is restricted to a safe alphabet; this
 # rules out path traversal like "../../etc/x". uuid4 strings match.

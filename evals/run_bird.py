@@ -53,20 +53,19 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-import sqlglot
 from dotenv import load_dotenv
-from sqlglot import exp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # run as a script from the repo root
 
 from askdb import guard
 from askdb.agent import Answer
 from askdb.config import get_settings
+from evals import oracle
 from evals.compare import compare, has_top_level_order_by
 
 RESULTS = Path("evals/results")
 GOLD_TIMEOUT_S = 60
-EVAL_ROW_LIMIT = 100_000  # high, so the scored result isn't cut by the UI's row limit
+EVAL_ROW_LIMIT = 1_000_000  # above any BIRD dev answer (largest seen: 228,765 rows, q384), so scoring is never cut
 
 
 @dataclass(frozen=True)
@@ -122,12 +121,23 @@ def configure(spec: RunSpec, schema: str, bird_url: str, self_retries: int) -> N
     get_settings.cache_clear()
 
 
-def oracle_answer(item: dict) -> Answer:
-    tree = sqlglot.parse_one(item["SQL"], read="sqlite")
-    for ident in tree.find_all(exp.Identifier):  # names are lowercased in Postgres (scripts/load_bird.py)
-        ident.set("this", ident.name.lower())
-    pg_sql = tree.sql(dialect="postgres")
-    return Answer(insight="", chart=None, sql=pg_sql, cost={"inr": 0.0}, ok=True)
+def column_types(url: str, schema: str, cache: dict) -> dict[str, dict[str, str]]:
+    """{table: {column: data_type}} of one loaded BIRD schema, read once per schema."""
+    if schema not in cache:
+        with psycopg.connect(url) as conn:
+            rows = conn.execute(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = %s",
+                (schema,),
+            ).fetchall()
+        cache[schema] = {}
+        for table, column, dtype in rows:
+            cache[schema].setdefault(table, {})[column] = dtype
+    return cache[schema]
+
+
+def oracle_answer(item: dict, types: dict[str, dict[str, str]]) -> Answer:
+    """Gold SQL translated to Postgres (see evals/oracle.py)."""
+    return Answer(insight="", chart=None, sql=oracle.translate(item["SQL"], types), cost={"inr": 0.0}, ok=True)
 
 
 def retries_used(answer: Answer) -> int | None:
@@ -146,6 +156,7 @@ def question_text(item: dict) -> str:
 
 def evaluate(spec: RunSpec, items: list[dict], args, gold_cache: dict) -> list[dict]:
     rows = []
+    type_cache: dict = {}
     for n, item in enumerate(items, 1):
         db_id = item["db_id"]
         rec: dict[str, Any] = {
@@ -170,7 +181,7 @@ def evaluate(spec: RunSpec, items: list[dict], args, gold_cache: dict) -> list[d
         started = time.perf_counter()
         try:
             if spec.agent == "oracle":
-                answer = oracle_answer(item)
+                answer = oracle_answer(item, column_types(args.bird_url, db_id, type_cache))
             else:
                 from askdb import ask  # imported late: --agent oracle works before the agent exists
 
