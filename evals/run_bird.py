@@ -184,7 +184,8 @@ def evaluate(spec: RunSpec, items: list[dict], args, gold_cache: dict) -> list[d
         rec |= {
             "sql": answer.sql,
             "agent_ok": answer.ok,
-            "cost_inr": answer.cost.get("inr"),
+            # Unpriced runs report a lower bound (often 0): record unknown, never a fake ₹0.
+            "cost_inr": answer.cost.get("inr") if answer.cost.get("priced", True) else None,
             "input_tokens": answer.cost.get("input_tokens"),
             "output_tokens": answer.cost.get("output_tokens"),
             "latency_ms": round(latency_ms, 1),
