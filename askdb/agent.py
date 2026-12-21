@@ -189,7 +189,10 @@ def _chat_with_tools(
         _trace_llm(state, step, resp, round=round_no, tool_calls=[c.name for c in resp.tool_calls])
         if not resp.tool_calls or round_no == max_rounds:
             return resp, messages
-        messages.append({"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls})
+        turn = {"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls}
+        if resp.provider_parts:
+            turn["provider_parts"] = resp.provider_parts  # e.g. Gemini thought signatures
+        messages.append(turn)
         for call in resp.tool_calls:
             started = time.perf_counter()
             result = _run_tool(call)

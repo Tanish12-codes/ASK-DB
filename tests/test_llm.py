@@ -286,3 +286,79 @@ def test_missing_api_key_is_a_clear_error(monkeypatch, provider):
     monkeypatch.delenv(llm.API_KEY_ENV[provider], raising=False)
     with pytest.raises(LLMError, match=llm.API_KEY_ENV[provider]):
         llm._client(provider)
+
+
+# --- Gemini thought signatures ------------------------------------------------
+
+
+def _gemini_reply_with_signatures():
+    from google.genai import types
+
+    parts = [
+        types.Part(text="Let me look.", thought_signature=b"sig-text"),
+        types.Part(
+            function_call=types.FunctionCall(name="describe_table", args={"table": "a"}), thought_signature=b"sig-1"
+        ),
+        types.Part(
+            function_call=types.FunctionCall(name="describe_table", args={"table": "b"}), thought_signature=b"sig-2"
+        ),
+    ]
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=parts))],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(prompt_token_count=5, candidates_token_count=3),
+    )
+
+
+def test_gemini_signatures_are_parsed_per_call():
+    r = llm.from_gemini_response(_gemini_reply_with_signatures(), "gm")
+    assert [c.signature for c in r.tool_calls] == [b"sig-1", b"sig-2"]
+    assert r.provider_parts["provider"] == "gemini" and len(r.provider_parts["parts"]) == 3
+
+
+def _replayed_model_parts(assistant_msg):
+    req = llm.to_gemini_request(
+        [
+            {"role": "user", "content": "q"},
+            assistant_msg,
+            {"role": "tool", "name": "describe_table", "content": "x"},
+            {"role": "tool", "name": "describe_table", "content": "y"},
+        ],
+        tools=[{"name": "describe_table", "parameters": {"type": "object", "properties": {}}}],
+        system="s",
+        temperature=0.0,
+        model="gm",
+    )
+    model_turns = [c for c in req["contents"] if c.role == "model"]
+    assert len(model_turns) == 1
+    return model_turns[0].parts
+
+
+def test_gemini_replay_keeps_signatures_in_place():
+    r = llm.from_gemini_response(_gemini_reply_with_signatures(), "gm")
+    msg = {"role": "assistant", "content": r.text, "tool_calls": r.tool_calls, "provider_parts": r.provider_parts}
+    parts = _replayed_model_parts(msg)
+    assert [p.thought_signature for p in parts] == [b"sig-text", b"sig-1", b"sig-2"]
+    assert [p.function_call.args["table"] for p in parts[1:]] == ["a", "b"]
+    assert parts[0].text == "Let me look."
+
+
+def test_gemini_replay_without_provider_parts_uses_call_signatures():
+    r = llm.from_gemini_response(_gemini_reply_with_signatures(), "gm")
+    parts = _replayed_model_parts({"role": "assistant", "content": "", "tool_calls": r.tool_calls})
+    assert [p.thought_signature for p in parts] == [b"sig-1", b"sig-2"]
+
+
+def test_other_providers_ignore_provider_parts():
+    msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [ToolCall("describe_table", {"table": "a"}, "c1", b"sig")],
+        "provider_parts": {"provider": "gemini", "parts": [{"text": "x"}]},
+    }
+    msgs = [
+        {"role": "user", "content": "q"},
+        msg,
+        {"role": "tool", "tool_call_id": "c1", "name": "describe_table", "content": "x"},
+    ]
+    for build in (llm.to_openai_request, llm.to_claude_request):
+        assert "b'sig'" not in repr(build(msgs, [], "s", 0.0, "m"))
