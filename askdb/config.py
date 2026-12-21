@@ -26,6 +26,10 @@ class Settings:
     trace_dir: str = "traces"
     row_limit: int = 1000  # LIMIT the guard enforces on every query
     statement_timeout_ms: int = 15_000  # per-query timeout set on the session
+    # EXPLAIN total cost above this -> HITL approval. Postgres cost units are
+    # relative (seq_page_cost = 1 per 8 kB page read sequentially), so 100k is
+    # roughly a sequential read of ~800 MB: far beyond any normal Olist query.
+    approval_cost_threshold: float = 100_000.0
 
 
 def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
@@ -41,6 +45,20 @@ def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
         value = int(raw.strip().replace("_", ""))
     except ValueError as exc:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _float_env(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """Float counterpart of ``_int_env``, with the same fail-loudly rules."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw.strip().replace("_", ""))
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
     return value
@@ -65,6 +83,7 @@ def load_settings() -> Settings:
         trace_dir=(os.getenv("TRACE_DIR") or "traces").strip(),
         row_limit=_int_env("ROW_LIMIT", 1000, minimum=1),
         statement_timeout_ms=_int_env("STATEMENT_TIMEOUT_MS", 15_000, minimum=1),
+        approval_cost_threshold=_float_env("APPROVAL_COST_THRESHOLD", 100_000.0),
     )
 
 
