@@ -1,0 +1,2 @@
+# Postgres 16 with a read-only application role.
+services: {}
