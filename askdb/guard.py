@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 @dataclass(frozen=True)
 class GuardResult:
     allowed: bool
-    reason: str | None = None            # human-readable why it was blocked; None if allowed
-    normalized_sql: str | None = None    # sqlglot-rendered SQL (with LIMIT enforced) if allowed
+    reason: str | None = None  # human-readable why it was blocked; None if allowed
+    normalized_sql: str | None = None  # sqlglot-rendered SQL (with LIMIT enforced) if allowed
     tables: list[str] = field(default_factory=list)  # tables referenced
 
 

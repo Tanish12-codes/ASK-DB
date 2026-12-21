@@ -9,8 +9,8 @@ class QueryResult(TypedDict):
     columns: list[str]
     rows: list[list[Any]]
     row_count: int
-    truncated: bool          # True if the guard's LIMIT cut results off
-    error: str | None        # DB or guard error message; None on success
+    truncated: bool  # True if the guard's LIMIT cut results off
+    error: str | None  # DB or guard error message; None on success
 
 
 # mcp = FastMCP("askdb")  — tools below get @mcp.tool() when implemented.
