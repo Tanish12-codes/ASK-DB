@@ -48,6 +48,11 @@ following the plan and schema notes. Rules:
 - Give computed columns clear aliases; order results meaningfully.
 - Return at most a few hundred rows; aggregate rather than list everything.
 - Never write INSERT, UPDATE, DELETE, DDL, or more than one statement.
+- Match literal types to column types. Some text columns hold codes that look
+  like numbers ('00', '2014-2015', zip codes with leading zeros). Compare a
+  text column with a quoted literal (WHERE code = '00', not = 0). Check column
+  types with describe_table before comparing against a number, and CAST
+  explicitly only when you need arithmetic on a text column.
 
 If you are given an error or a warning about a previous attempt, fix that
 specific problem. If you are told the result looked suspicious but you are sure
@@ -89,6 +94,25 @@ Facts about this database (Brazilian e-commerce, Olist):
 """
 
 
+def error_hint(problem: str | None) -> str | None:
+    """A targeted fix hint for common PostgreSQL errors, or None.
+
+    Postgres doesn't compare text with numbers implicitly (SQLite does), so a
+    query written for a looser dialect fails with "operator does not exist".
+    """
+    p = (problem or "").lower()
+    if "operator does not exist" in p and any(t in p for t in ("text", "character varying", "varchar")):
+        return (
+            "a text column was compared with a number. Check the column types with "
+            "describe_table; quote the literal (e.g. = '00') or CAST explicitly."
+        )
+    if "function sum(boolean) does not exist" in p or ("sum(" in p and "boolean" in p):
+        return "sum() doesn't take booleans in PostgreSQL; use count(*) FILTER (WHERE ...) or sum(x::int)."
+    if "must appear in the group by clause" in p:
+        return "every non-aggregated selected column must be in GROUP BY (PostgreSQL is strict about this)."
+    return None
+
+
 def history_text(history: list[dict[str, str]] | None) -> str:
     """Earlier turns as context: question, the SQL used and the answer given.
 
@@ -118,6 +142,7 @@ def sql_writer_user(question: str, plan: str, feedback: list[str], history: list
     parts = [history_text(history), f"Question: {question}", f"Plan and schema notes:\n{plan}"]
     if feedback:
         attempts = "\n".join(f"- {f}" for f in feedback)
+        # The raw database error is kept verbatim above; hints are added after it.
         parts.append(f"Previous attempts and what went wrong:\n{attempts}")
     return "\n\n".join(p for p in parts if p)
 
