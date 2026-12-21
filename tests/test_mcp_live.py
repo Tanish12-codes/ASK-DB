@@ -78,3 +78,15 @@ def test_search_path_is_the_configured_schema():
     with srv._connect() as conn, conn.cursor() as cur:
         cur.execute("SHOW search_path")
         assert cur.fetchone()[0] == "public"
+
+
+def test_join_fanout_flags_bad_joins_only():
+    good = srv.explain(
+        "SELECT c.customer_state, count(*) FROM orders o JOIN customers c USING (customer_id) GROUP BY 1"
+    )
+    # Wrong join condition: every order joins every customer in one state.
+    bad = srv.explain("SELECT count(*) FROM orders o JOIN customers c ON c.customer_state = 'SP'")
+    cross = srv.explain("SELECT count(*) FROM orders a, orders b")
+    assert good["join_fanout"] <= 1.5
+    assert bad["join_fanout"] > 10
+    assert cross["join_fanout"] > 100
