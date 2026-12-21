@@ -71,6 +71,7 @@ class FakeDB:
         self.results = deque(results or [ok_result()])
         self.explains = deque(explains or [{"rows": 10.0, "total_cost": 5.0, "error": None}])
         self.run_calls: list[str] = []
+        self.explain_calls: list[str] = []
         self.tool_calls: list[tuple] = []
 
     def run_sql(self, sql):
@@ -78,6 +79,7 @@ class FakeDB:
         return self.results.popleft() if len(self.results) > 1 else self.results[0]
 
     def explain(self, sql):
+        self.explain_calls.append(sql)
         return self.explains.popleft() if len(self.explains) > 1 else self.explains[0]
 
     def describe_table(self, table):
@@ -129,7 +131,7 @@ def test_happy_path(monkeypatch, fake_db):
     assert ans.sql == SQL_A
     assert ans.insight == "SP has the most customers (40)."
     assert ans.chart == {"data": [{"type": "bar"}]}
-    assert step_names(ans) == ["planner", "sql_writer", "executor", "verifier", "answer"]
+    assert step_names(ans) == ["planner", "sql_writer", "estimate", "executor", "verifier", "answer"]
     assert fake_db.run_calls == [SQL_A]
     # 3 LLM calls x (10 in, 5 out, 0.25 INR), summed from the trace file
     assert ans.cost["input_tokens"] == 30 and ans.cost["output_tokens"] == 15
@@ -384,3 +386,51 @@ def test_every_step_is_traced(monkeypatch, fake_db):
     ans = agent.ask("q")
     steps = {r["step"] for r in tracing.read(ans.run_id)}
     assert {"planner", "sql_writer", "executor", "verifier", "answer"} <= steps
+
+
+# --- follow-ups: one EXPLAIN per query, join fan-out ------------------------
+
+
+def test_resume_does_not_explain_again(monkeypatch, fake_db):
+    fake_db.explains = deque([BIG])
+    use_llm(monkeypatch)
+    paused = agent.ask("q")
+    assert fake_db.explain_calls == [SQL_A]
+    agent.resume(paused.run_id, approved=True)
+    assert fake_db.explain_calls == [SQL_A]  # the recorded estimate was reused
+    assert fake_db.run_calls == [SQL_A]
+
+
+def test_retry_gets_a_fresh_estimate(monkeypatch, fake_db):
+    fake_db.results = deque([err_result("SyntaxError: x"), ok_result()])
+    use_llm(monkeypatch, sql_writer=[f"```sql\n{SQL_A}\n```", f"```sql\n{SQL_B}\n```"])
+    agent.ask("q")
+    assert fake_db.explain_calls == [SQL_A, SQL_B]
+
+
+def test_row_explosion_triggers_retry(monkeypatch, fake_db):
+    fake_db.explains = deque(
+        [
+            {"rows": 10.0, "total_cost": 5.0, "error": None, "join_fanout": 2500.0},
+            {"rows": 10.0, "total_cost": 5.0, "error": None, "join_fanout": 1.0},
+        ]
+    )
+    fake_llm = use_llm(monkeypatch, sql_writer=[f"```sql\n{SQL_A}\n```", f"```sql\n{SQL_B}\n```"])
+    ans = agent.ask("q")
+    assert ans.ok and ans.sql == SQL_B
+    retry_prompt = fake_llm.calls_for(prompts.SQL_WRITER_SYSTEM)[1]["messages"][0]["content"]
+    assert "multiply rows about 2,500x" in retry_prompt
+
+
+def test_kept_many_to_many_join_is_accepted_with_caveat(monkeypatch, fake_db):
+    fake_db.explains = deque([{"rows": 10.0, "total_cost": 5.0, "error": None, "join_fanout": 50.0}])
+    fake_llm = use_llm(monkeypatch)  # writer returns SQL_A both times
+    ans = agent.ask("q")
+    assert ans.ok
+    answer_prompt = fake_llm.calls_for(prompts.ANSWER_SYSTEM)[0]["messages"][0]["content"]
+    assert "multiply rows" in answer_prompt
+
+
+def test_fanout_threshold():
+    assert agent.suspicion(ok_result(), join_fanout=agent.MAX_JOIN_FANOUT) is None
+    assert "multiply rows" in agent.suspicion(ok_result(), join_fanout=agent.MAX_JOIN_FANOUT + 1)

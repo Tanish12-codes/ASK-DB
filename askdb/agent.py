@@ -10,15 +10,19 @@ has one job and a fixed place in the flow, so the expensive or risky parts
 them, and every step is traced on its own.
 
     planner ──> sql_writer ──> executor ──> verifier ──> answer
-                    ^                          │
-                    └──── retry (with feedback)┘
+                    ^           │    ^          │
+                    │           v    │ yes      │
+                    │          approval ── no ──┤
+                    └──── retry (with feedback)─┘
 
 * planner     explores the schema with tools and writes a plan.
 * sql_writer  writes one query; on retries it sees what went wrong before.
-* executor    gets an EXPLAIN estimate, asks for approval if it is expensive,
-              then runs the query (always through the guard).
-* verifier    deterministic checks: DB/guard error, empty result, all-NULL
-              columns. No LLM call, so checking costs nothing.
+* executor    gets an EXPLAIN estimate; if it is expensive, hands over to
+              approval; otherwise runs the query (always through the guard).
+* approval    pauses the run (LangGraph interrupt) until a human decides.
+* verifier    deterministic checks: DB/guard error, a join that multiplies
+              rows, empty result, all-NULL columns. No LLM call, so checking
+              costs nothing.
 * answer      turns the result into a plain-English insight and a chart, or
               says honestly why there is no answer.
 """
@@ -76,6 +80,10 @@ PLANNER_TOOL_ROUNDS = 6
 SQL_WRITER_TOOL_ROUNDS = 2
 MAX_TOOL_RESULT_CHARS = 8_000
 ANSWER_RESULT_ROWS = 50  # rows shown to the answer step
+# Joins estimated to multiply rows more than this are flagged as suspicious.
+# Generous on purpose: estimates are rough, and a legitimate many-to-many join
+# can be accepted by the writer returning the same query.
+MAX_JOIN_FANOUT = 10.0
 
 EXPLORATION_TOOLS = [
     {
@@ -196,15 +204,21 @@ def _same_sql(a: str | None, b: str | None) -> bool:
     return " ".join((a or "").lower().split()) == " ".join((b or "").lower().split())
 
 
-def suspicion(result: dict[str, Any] | None) -> str | None:
+def suspicion(result: dict[str, Any] | None, join_fanout: float = 1.0) -> str | None:
     """Why a successful result looks wrong, or None if it looks fine.
 
     Deliberately simple and cheap. Each check catches a common text-to-SQL
-    mistake: a filter on a misspelled value (no rows), or a join or column
-    that matched nothing (a column that is entirely NULL).
+    mistake: a join that multiplies rows (planner estimate, see
+    mcp_server.plan_fanout), a filter on a misspelled value (no rows), or a
+    join or column that matched nothing (a column that is entirely NULL).
     """
     if not result or result.get("error"):
         return None
+    if join_fanout > MAX_JOIN_FANOUT:
+        return (
+            f"a join is estimated to multiply rows about {join_fanout:,.0f}x; check the join keys "
+            "(missing condition, or a many-to-many join that counts rows more than once)"
+        )
     if result.get("row_count", 0) == 0:
         return "the query returned no rows; check filter values and their exact spelling/format"
     rows = result.get("rows") or []
@@ -280,23 +294,61 @@ def _approved_before(state: AgentState, sql: str) -> bool:
     )
 
 
-def executor(state: AgentState) -> AgentState:
-    from langgraph.types import interrupt
+def _current_estimate(state: AgentState, sql: str) -> dict[str, Any] | None:
+    """The estimate already recorded for `sql` in this attempt, if any.
 
+    Looks back only as far as the latest sql_writer step, so a retry always
+    gets a fresh EXPLAIN.
+    """
+    for s in reversed(state.get("steps", [])):
+        if s.get("step") == "sql_writer":
+            return None
+        if s.get("step") == "estimate" and _same_sql(s.get("sql"), sql):
+            return s
+    return None
+
+
+def _approval_reasons(est: dict[str, Any]) -> list[str]:
     settings = get_settings()
-    sql = state.get("sql", "")
-    steps = state.get("steps", [])
+    reasons = []
+    if est["rows"] > settings.approval_row_estimate:
+        reasons.append(f"about {est['rows']:,.0f} rows estimated (limit {settings.approval_row_estimate:,})")
+    if est["total_cost"] > settings.approval_cost_threshold:
+        reasons.append(f"planner cost {est['total_cost']:,.0f} (limit {settings.approval_cost_threshold:,.0f})")
+    return reasons
 
-    started = time.perf_counter()
-    est = db.explain(sql)
-    _trace(
-        state,
-        "executor",
-        latency_ms=round((time.perf_counter() - started) * 1000, 1),
-        ok=est["error"] is None,
-        error=est["error"],
-        detail={"phase": "explain", "sql": sql, "rows": est["rows"], "total_cost": est["total_cost"]},
-    )
+
+def executor(state: AgentState) -> AgentState:
+    """Estimate, then run, the current SQL.
+
+    If the estimate needs approval, this node stops and routes to the
+    ``approval`` node instead of running. The estimate is saved in the step
+    log first, so coming back after approval reuses it rather than running
+    EXPLAIN again.
+    """
+    sql = state.get("sql", "")
+    est = _current_estimate(state, sql)
+    if est is None:
+        started = time.perf_counter()
+        explained = db.explain(sql)
+        _trace(
+            state,
+            "executor",
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+            ok=explained["error"] is None,
+            error=explained["error"],
+            detail={"phase": "explain", "sql": sql, **{k: v for k, v in explained.items() if k != "error"}},
+        )
+        est = {
+            "step": "estimate",
+            "sql": sql,
+            "rows": explained["rows"],
+            "total_cost": explained["total_cost"],
+            "join_fanout": explained.get("join_fanout", 1.0),
+            "error": explained["error"],
+        }
+        state = {**state, "steps": _step(state, est)}
+
     if est["error"]:
         # The guard or the planner already rejected it; running it would only
         # hit the same error, so report this one.
@@ -304,25 +356,14 @@ def executor(state: AgentState) -> AgentState:
         return {
             "result": result,
             "error": est["error"],
+            "needs_approval": False,
             "steps": _step(state, {"step": "executor", "sql": sql, "error": est["error"]}),
         }
 
-    reasons = []
-    if est["rows"] > settings.approval_row_estimate:
-        reasons.append(f"about {est['rows']:,.0f} rows estimated (limit {settings.approval_row_estimate:,})")
-    if est["total_cost"] > settings.approval_cost_threshold:
-        reasons.append(f"planner cost {est['total_cost']:,.0f} (limit {settings.approval_cost_threshold:,.0f})")
-
+    reasons = _approval_reasons(est)
     if reasons and not _approved_before(state, sql):
-        # Pauses the graph here. When resumed, this node runs again from the
-        # top and interrupt() returns the human's decision instead.
-        decision = interrupt({"sql": sql, "rows": est["rows"], "total_cost": est["total_cost"], "reasons": reasons})
-        approved = bool(decision)
-        _trace(state, "approval", ok=approved, detail={"sql": sql, "approved": approved, "reasons": reasons})
-        steps = _step(state, {"step": "approval", "sql": sql, "approved": approved, "reasons": reasons})
-        if not approved:
-            return {"needs_approval": True, "approved": False, "result": None, "error": None, "steps": steps}
-        state = {**state, "steps": steps}
+        # Hand over to the approval node; nothing runs until a human decides.
+        return {"needs_approval": True, "approved": None, "result": None, "steps": state["steps"]}
 
     started = time.perf_counter()
     result = db.run_sql(sql)
@@ -338,10 +379,37 @@ def executor(state: AgentState) -> AgentState:
     return {
         "result": result,
         "error": result["error"],
-        "needs_approval": bool(reasons),
+        "needs_approval": False,
         "approved": True if reasons else state.get("approved"),
         "steps": _step(state, entry),
     }
+
+
+def approval(state: AgentState) -> AgentState:
+    """Pause for a human decision on the current, expensive query.
+
+    This node does nothing but interrupt, because LangGraph re-runs an
+    interrupted node from the top on resume: keeping the EXPLAIN in the
+    executor (which already finished) means it is not repeated.
+    """
+    from langgraph.types import interrupt
+
+    sql = state.get("sql", "")
+    est = _current_estimate(state, sql) or {"rows": 0.0, "total_cost": 0.0}
+    reasons = _approval_reasons(est)
+    decision = interrupt({"sql": sql, "rows": est["rows"], "total_cost": est["total_cost"], "reasons": reasons})
+    approved = bool(decision)
+    _trace(state, "approval", ok=approved, detail={"sql": sql, "approved": approved, "reasons": reasons})
+    return {
+        "approved": approved,
+        "needs_approval": False,
+        "steps": _step(state, {"step": "approval", "sql": sql, "approved": approved, "reasons": reasons}),
+    }
+
+
+def _fanout(state: AgentState) -> float:
+    est = _current_estimate(state, state.get("sql", ""))
+    return float(est.get("join_fanout", 1.0)) if est else 1.0
 
 
 def verifier(state: AgentState) -> AgentState:
@@ -353,7 +421,7 @@ def verifier(state: AgentState) -> AgentState:
         verdict, problem = "give_up", "the query was not approved"
     else:
         result = state.get("result") or {}
-        problem = result.get("error") or suspicion(result)
+        problem = result.get("error") or suspicion(result, _fanout(state))
         previous = [s for s in state.get("steps", []) if s.get("step") == "verifier"]
         if problem and not result.get("error") and previous and _same_sql(previous[-1].get("sql"), sql):
             # The writer saw the warning and kept the query on purpose: accept it
@@ -409,7 +477,7 @@ def _insight(state: AgentState, question: str, result: dict[str, Any]) -> str:
     caveat_parts = []
     if result.get("truncated"):
         caveat_parts.append(f"only the first {result['row_count']} rows were returned")
-    if (warn := suspicion(result)) is not None:
+    if (warn := suspicion(result, _fanout(state))) is not None:
         caveat_parts.append(warn)
     caveat = "; ".join(caveat_parts) or None
     shown = {
@@ -435,6 +503,16 @@ def _after_llm_step(state: AgentState) -> str:
     return "answer" if state.get("verdict") == "give_up" else "next"
 
 
+def _after_executor(state: AgentState) -> str:
+    return "approval" if state.get("needs_approval") else "verifier"
+
+
+def _after_approval(state: AgentState) -> str:
+    # Approved: back to the executor, which now runs the query.
+    # Rejected: the verifier turns it into an honest "not approved" answer.
+    return "executor" if state.get("approved") else "verifier"
+
+
 def _after_verifier(state: AgentState) -> str:
     return "sql_writer" if state.get("verdict") == "retry" else "answer"
 
@@ -448,13 +526,15 @@ def build_graph(checkpointer=None):
     g.add_node("planner", planner)
     g.add_node("sql_writer", sql_writer)
     g.add_node("executor", executor)
+    g.add_node("approval", approval)
     g.add_node("verifier", verifier)
     g.add_node("answer", answer)
 
     g.add_edge(START, "planner")
     g.add_conditional_edges("planner", _after_llm_step, {"next": "sql_writer", "answer": "answer"})
     g.add_conditional_edges("sql_writer", _after_llm_step, {"next": "executor", "answer": "answer"})
-    g.add_edge("executor", "verifier")
+    g.add_conditional_edges("executor", _after_executor, {"approval": "approval", "verifier": "verifier"})
+    g.add_conditional_edges("approval", _after_approval, {"executor": "executor", "verifier": "verifier"})
     g.add_conditional_edges("verifier", _after_verifier, {"sql_writer": "sql_writer", "answer": "answer"})
     g.add_edge("answer", END)
     # In-memory checkpoints are enough for one process (the Streamlit app);
