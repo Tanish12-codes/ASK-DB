@@ -46,31 +46,75 @@ def _node_types(*names: str) -> tuple[type, ...]:
 # exp.Command is sqlglot's fallback for statements it doesn't model
 # (EXPLAIN, SET, VACUUM, ...); an unknown statement is never safe.
 _FORBIDDEN_NODES = _node_types(
-    "Insert", "Update", "Delete", "Merge", "Create", "Drop", "Alter",
-    "TruncateTable", "Copy", "Grant", "Revoke", "Command", "Transaction",
-    "Commit", "Rollback", "Set", "Use", "Pragma", "Analyze", "LoadData",
+    "Insert",
+    "Update",
+    "Delete",
+    "Merge",
+    "Create",
+    "Drop",
+    "Alter",
+    "TruncateTable",
+    "Copy",
+    "Grant",
+    "Revoke",
+    "Command",
+    "Transaction",
+    "Commit",
+    "Rollback",
+    "Set",
+    "Use",
+    "Pragma",
+    "Analyze",
+    "LoadData",
     "Into",  # SELECT ... INTO new_table creates a table
     "Lock",  # SELECT ... FOR UPDATE / FOR SHARE takes row locks
 )
 
 # Functions that sleep, touch the filesystem or network, signal other
 # backends, change configuration or write sequence/large-object state.
-_BLOCKED_FUNCTIONS = frozenset({
-    "pg_sleep", "pg_sleep_for", "pg_sleep_until",
-    "pg_read_file", "pg_read_binary_file", "pg_ls_dir", "pg_stat_file",
-    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf",
-    "pg_rotate_logfile", "pg_promote", "pg_switch_wal",
-    "set_config", "current_setting",
-    "nextval", "setval",
-    "query_to_xml", "query_to_xml_and_xmlschema", "query_to_xmlschema",
-    "table_to_xml", "cursor_to_xml", "database_to_xml",
-    "schema_to_xml", "dblink",
-})
+_BLOCKED_FUNCTIONS = frozenset(
+    {
+        "pg_sleep",
+        "pg_sleep_for",
+        "pg_sleep_until",
+        "pg_read_file",
+        "pg_read_binary_file",
+        "pg_ls_dir",
+        "pg_stat_file",
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "pg_reload_conf",
+        "pg_rotate_logfile",
+        "pg_promote",
+        "pg_switch_wal",
+        "set_config",
+        "current_setting",
+        "nextval",
+        "setval",
+        "query_to_xml",
+        "query_to_xml_and_xmlschema",
+        "query_to_xmlschema",
+        "table_to_xml",
+        "cursor_to_xml",
+        "database_to_xml",
+        "schema_to_xml",
+        "dblink",
+    }
+)
 
 # Whole families blocked by prefix (dblink_exec, lo_import, pg_advisory_lock...).
 _BLOCKED_PREFIXES = (
-    "dblink", "lo_", "pg_advisory", "pg_try_advisory", "pg_ls_", "pg_read_",
-    "pg_logical_", "pg_replication_", "pg_create_", "pg_drop_", "pg_file_",
+    "dblink",
+    "lo_",
+    "pg_advisory",
+    "pg_try_advisory",
+    "pg_ls_",
+    "pg_read_",
+    "pg_logical_",
+    "pg_replication_",
+    "pg_create_",
+    "pg_drop_",
+    "pg_file_",
 )
 
 
@@ -130,7 +174,7 @@ def check(sql: str, *, default_limit: int = 1000) -> GuardResult:
     """
     try:
         return _check(sql, default_limit)
-    except Exception as exc:  # noqa: BLE001 - contract: the guard never raises
+    except Exception as exc:  # contract: the guard never raises
         # Fail closed: any surprise inside sqlglot means "not allowed".
         return _deny(f"could not validate query: {type(exc).__name__}")
 

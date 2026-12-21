@@ -24,8 +24,8 @@ class Settings:
     max_retries: int = 3  # self-correction attempts
     approval_row_estimate: int = 1_000_000  # EXPLAIN estimate above this -> HITL approval
     trace_dir: str = "traces"
-    row_limit: int = 1000                 # LIMIT the guard enforces on every query
-    statement_timeout_ms: int = 15_000    # per-query timeout set on the session
+    row_limit: int = 1000  # LIMIT the guard enforces on every query
+    statement_timeout_ms: int = 15_000  # per-query timeout set on the session
 
 
 def _int_env(name: str, default: int, *, minimum: int = 0) -> int:
