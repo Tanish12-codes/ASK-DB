@@ -1,14 +1,24 @@
-# Runtime and dev dependencies.
-mcp
-langgraph
-langchain-core
-sqlglot
-psycopg[binary]
-pandas
-plotly
-streamlit
-python-dotenv
-google-genai
-openai
-anthropic
-pytest
+# Pinned runtime + dev dependencies (Python 3.11). Upgrade deliberately, one at a time.
+
+# Agent + tools
+mcp==2.4.0
+langgraph==1.3.5
+langchain-core==1.9.6
+sqlglot==30.41.0
+
+# Database
+psycopg[binary]==3.3.10
+
+# Data + UI
+pandas==3.1.2
+plotly==7.2.0
+streamlit==1.68.0
+python-dotenv==1.2.4
+
+# LLM providers
+google-genai==3.12.0
+openai==3.74.1
+anthropic==2.23.0
+
+# Dev / tests
+pytest==9.2.0
