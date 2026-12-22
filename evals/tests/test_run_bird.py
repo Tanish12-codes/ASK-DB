@@ -1,5 +1,6 @@
 """Tests for how the BIRD harness classifies and summarises agent answers (no DB, no LLM)."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,3 +102,35 @@ def test_setup_warning_only_above_half(harness):
     ok = Answer(insight="", chart=None, sql="SELECT 1", ok=True)
     rows, _ = harness(lambda q, approve: ok)
     assert run_bird.setup_warnings([run_bird.summarize_run(SPEC, rows)]) == []
+
+
+QUOTA = "gemini call failed (after 4 attempts): ClientError: 429 RESOURCE_EXHAUSTED. quota"
+
+
+def row(qid, status="ok", error=None):
+    return {"run": SPEC.label, "mode": "self", "repeat": 1, "question_id": qid, "status": status, "error": error}
+
+
+def test_resume_keeps_finished_rows_and_asks_the_rest(monkeypatch):
+    asked, saved = [], []
+    monkeypatch.setattr(run_bird, "evaluate", lambda s, items, *a: asked.append(items[0]["question_id"]) or [row(3)])
+    finished = {run_bird.row_key(r): r for r in (row(0), row(1), row(2))}
+    rows = run_bird.evaluate_resumable(SPEC, ITEMS, ARGS, {}, finished, saved.append)
+    assert asked == [3] and saved == [row(3)] and [r["question_id"] for r in rows] == [0, 1, 2, 3]
+
+
+def test_run_stops_when_quota_is_used_up_and_keeps_what_was_saved(monkeypatch):
+    saved = []
+    results = iter([row(0), row(1, "agent_error", QUOTA), row(2, "agent_error", QUOTA)])
+    monkeypatch.setattr(run_bird, "evaluate", lambda *a: [next(results)])
+    with pytest.raises(run_bird.QuotaExhausted):
+        run_bird.evaluate_resumable(SPEC, ITEMS, ARGS, {}, {}, saved.append)
+    assert [r["question_id"] for r in saved] == [0, 1, 2]
+
+
+def test_load_finished_drops_provider_errors_but_keeps_agent_mistakes(tmp_path):
+    raw = tmp_path / "bird_x.jsonl"
+    mistake = row(2, "agent_error", "UndefinedColumn: column t1.school does not exist")
+    rows = [row(0), row(1, "agent_error", QUOTA), mistake]
+    raw.write_text("\n".join(json.dumps(r) for r in rows), "utf-8")
+    assert [k[-1] for k in run_bird.load_finished(raw)] == [0, 2]
