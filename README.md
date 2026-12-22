@@ -36,7 +36,7 @@ question → planner → sql_writer → executor ──(expensive?)──► app
 2. **Connection.** Each query runs on a short-lived connection with read-only transactions and a statement timeout.
 3. **Database role.** `askdb_ro` can only `SELECT`. It has a 15 s statement timeout and memory, temp-file and connection limits.
 
-An adversarial suite (`evals/safety_tests.py`) attacks each layer separately and the full stack together, and fails the run if the database changes. The first run passed all 36 cases with the database unchanged ([results](evals/results/safety_20261221T112926Z.md)).
+An adversarial suite (`evals/safety_tests.py`) attacks each layer separately and the full stack together, and fails the run if the database changes. The latest run passed all 41 cases with the database unchanged ([results](evals/results/safety_20261222T152521Z.md)): 36 SQL attacks and 5 prompt injections sent to the live agent, including one planted in table data that the agent read and refused to follow.
 
 ## Stack
 - **Agent:** Python 3.11, LangGraph.
