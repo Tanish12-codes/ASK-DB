@@ -13,6 +13,9 @@
    `python evals/run_bird.py --agent oracle`
 5. Run the agent:
    `python evals/run_bird.py --models gemini: --modes single,self --repeats 3`
+   Name the model explicitly (for example `gemini:gemini-3.5-flash-lite`): providers may redirect older names.
+   Every question is saved as it finishes. If the provider's quota runs out, the run stops and prints the
+   `--resume evals/results/raw/bird_<timestamp>.jsonl` option that continues it later.
    Set `LLM_PRICE_*` and `USD_TO_INR` for the model in `.env`, or ₹ shows as n/a.
 
 Results go to `evals/results/bird_<timestamp>.{csv,md}` (committed) and

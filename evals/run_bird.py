@@ -42,6 +42,7 @@ import csv
 import json
 import math
 import os
+import re
 import sqlite3
 import statistics
 import sys
@@ -168,6 +169,48 @@ def answer_failure(answer: Answer) -> tuple[str, str] | None:
 def question_text(item: dict) -> str:
     hint = (item.get("evidence") or "").strip()
     return f"{item['question']}\nHint: {hint}" if hint else item["question"]
+
+
+# ---------------------------------------------------------------- resume
+
+QUOTA_ERROR = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|rate.?limit", re.IGNORECASE)
+PROVIDER_ERROR = re.compile(r"call failed.*(\b(429|5\d\d)\b|RESOURCE_EXHAUSTED|UNAVAILABLE)", re.IGNORECASE)
+MAX_QUOTA_FAILURES = 2  # in a row: each one already waited out the per-minute limit, so the quota is used up
+
+
+class QuotaExhausted(Exception):
+    """The provider keeps refusing calls; the run should stop and be resumed later."""
+
+
+def is_provider_error(row: dict) -> bool:
+    """True when the provider was unavailable, so the row says nothing about the agent's accuracy."""
+    return row["status"] == "agent_error" and bool(PROVIDER_ERROR.search(row.get("error") or ""))
+
+
+def row_key(row: dict) -> tuple:
+    return row["run"], row["mode"], row["repeat"], row["question_id"]
+
+
+def load_finished(path: Path) -> dict[tuple, dict]:
+    """Rows of an earlier raw file by key. Provider errors are left out, so a resumed run asks them again."""
+    rows = [json.loads(line) for line in path.read_text("utf-8").splitlines() if line.strip()]
+    return {row_key(r): r for r in rows if not is_provider_error(r)}
+
+
+def evaluate_resumable(spec: RunSpec, items: list[dict], args, gold_cache: dict, finished: dict, save) -> list[dict]:
+    """Run each unfinished question and save its row at once. Raises QuotaExhausted when calls keep being refused."""
+    rows, refused = [], 0
+    for n, item in enumerate(items, 1):
+        row = finished.get((spec.label, spec.mode, spec.repeat, item["question_id"]))
+        if row is None:
+            print(f"[{n}/{len(items)}]", end="", flush=True)
+            row = evaluate(spec, [item], args, gold_cache)[0]
+            save(row)
+            refused = refused + 1 if is_provider_error(row) and QUOTA_ERROR.search(row["error"]) else 0
+            if refused >= MAX_QUOTA_FAILURES:
+                raise QuotaExhausted
+        rows.append(row)
+    return rows
 
 
 # ---------------------------------------------------------------- main loop
@@ -329,6 +372,7 @@ def main() -> int:
     p.add_argument("--repeats", type=int, default=1)
     p.add_argument("--self-retries", type=int, default=3)
     p.add_argument("--limit", type=int, help="only the first N questions (smoke test)")
+    p.add_argument("--resume", type=Path, help="raw .jsonl of an unfinished run: keep its rows, ask only the rest")
     p.add_argument("--subset", type=Path, default=Path("evals/bird/subset.json"))
     p.add_argument("--databases-dir", type=Path, default=Path("data/bird/dev/dev_databases"))
     p.add_argument("--bird-url", default=os.environ.get("BIRD_DATABASE_URL"))
@@ -350,17 +394,25 @@ def main() -> int:
             for r in range(1, args.repeats + 1)
         ]
 
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    finished = load_finished(args.resume) if args.resume else {}
+    ts = args.resume.stem.removeprefix("bird_") if args.resume else datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     (RESULTS / "raw").mkdir(parents=True, exist_ok=True)
-    raw_path = RESULTS / "raw" / f"bird_{ts}.jsonl"
+    raw_path = args.resume or RESULTS / "raw" / f"bird_{ts}.jsonl"
     gold_cache: dict = {}
     summaries = []
-    with raw_path.open("w", encoding="utf-8") as raw:
-        for spec in specs:
-            rows = evaluate(spec, items, args, gold_cache)
-            for r in rows:
-                raw.write(json.dumps(r, default=str, ensure_ascii=False) + "\n")
-            summaries.append(summarize_run(spec, rows))
+    with raw_path.open("a", encoding="utf-8") as raw:
+
+        def save(row: dict) -> None:
+            raw.write(json.dumps(row, default=str, ensure_ascii=False) + "\n")
+            raw.flush()
+
+        try:
+            for spec in specs:
+                rows = evaluate_resumable(spec, items, args, gold_cache, finished, save)
+                summaries.append(summarize_run(spec, rows))
+        except QuotaExhausted:
+            print(f"\nLLM quota used up. Finished questions are saved; continue later with --resume {raw_path}")
+            return 2
 
     with (RESULTS / f"bird_{ts}.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(summaries[0]))
